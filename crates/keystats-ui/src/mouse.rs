@@ -259,15 +259,19 @@ impl Mouse {
             if clicked_outside(&ctx, &[prect, fb]) { self.filter_open = false; }
         }
 
-        // info-bulle discrète : nombre de clics de la case survolée
+        // info-bulle (même style que celle de la frise) : seulement le nombre de clics de la case survolée
         if let (Some(pp), Some((c, rw))) = (ptr, hover) {
             let n = dense[rw * cols + c];
             if n > 0 {
                 egui::Area::new(Id::new("mouse_tip")).order(egui::Order::Tooltip).interactable(false)
                     .fixed_pos(pp + vec2(14.0, 16.0)).show(&ctx, |ui| {
-                        egui::Frame::none().fill(BG2).stroke(st(EDGE)).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
-                            ui.label(egui::RichText::new(format!("{} clics", fmt_int(n))).size(11.0).color(TEXT));
-                        });
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(24, 26, 30, 195))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(90, 95, 105, 140)))
+                            .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(fmt_int(n)).size(12.0).color(Color32::from_rgba_unmultiplied(232, 235, 238, 235)));
+                            });
                     });
             }
         }
@@ -345,11 +349,19 @@ fn panel_ui(p: &egui::Painter, rect: Rect, title: &str, sub: &str, stats: Option
         .iter().map(|(l, k)| (*l, get(k))).filter(|(_, n)| *n > 0).collect();
     let wheel: Vec<(&str, i64)> = [("Haut", "WU"), ("Bas", "WD"), ("Gauche", "WL"), ("Droite", "WR")]
         .iter().map(|(l, k)| (*l, get(k))).filter(|(_, n)| *n > 0).collect();
-    for (name, rows) in [("Boutons", &clicks), ("Molette", &wheel)] {
-        if rows.is_empty() || y > bottom - 40.0 { continue; }
-        head(p, x0, &mut y, name);
-        let max = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
-        for (label, n) in rows.iter() {
+    // boutons : pas de titre (les lignes parlent d'elles-mêmes)
+    if !clicks.is_empty() && y < bottom - RH {
+        y += 8.0;
+        let max = clicks.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+        for (label, n) in clicks.iter() {
+            if y > bottom - RH { break; }
+            bar_row(p, x0, x1, &mut y, label, fmt_int(*n), *n as f32 / max as f32, teal);
+        }
+    }
+    if !wheel.is_empty() && y < bottom - 40.0 {
+        head(p, x0, &mut y, "Molette");
+        let max = wheel.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+        for (label, n) in wheel.iter() {
             if y > bottom - RH { break; }
             bar_row(p, x0, x1, &mut y, label, fmt_int(*n), *n as f32 / max as f32, teal);
         }
