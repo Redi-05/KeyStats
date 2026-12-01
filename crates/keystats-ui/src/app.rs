@@ -1,6 +1,7 @@
 use crate::data::{self, AppMeta, Bar, Globals, Msg, Req};
 use crate::icons::Icon;
 use crate::keyboard::{KbEnv, Keyboard};
+use crate::mouse::{Mouse, MouseEnv};
 use crate::settings;
 use crate::theme::*;
 use crate::timectl::*;
@@ -83,6 +84,7 @@ pub struct App {
     hover_bar: Option<HoverBar>,
     hover_time: Option<i64>,
     kb: Keyboard,
+    mouse: Mouse,
     settings_path: PathBuf,
     last_saved: String,
     last_save: Instant,
@@ -153,6 +155,22 @@ fn hsv(h: f32, s: f32, v: f32) -> Color32 {
     Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
 }
 
+/// Hachures diagonales (zones sans données : futur, ou avant le premier enregistrement).
+fn hatch(p: &egui::Painter, r: Rect) {
+    if r.width() < 1.0 || r.height() < 1.0 { return; }
+    let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+    p.rect_filled(r, 0.0, Color32::from_white_alpha(5));
+    let stroke = egui::Stroke::new(1.0_f32, Color32::from_white_alpha(22));
+    let (gap, h) = (9.0_f32, r.height());
+    let mut x = r.min.x - h;
+    let mut guard = 0;
+    while x < r.max.x && guard < 4000 {
+        guard += 1;
+        p.line_segment([pos2(x, r.max.y), pos2(x + h, r.min.y)], stroke);
+        x += gap;
+    }
+}
+
 /// Groupes de barres de l'ancien cache, fusionnés par colonne de pixel quand elles sont plus étroites qu'un pixel.
 fn prev_groups(prev: &Prev, v0: i64, v1: i64, xof: &dyn Fn(i64) -> f32) -> Vec<Group> {
     let mut groups = vec![];
@@ -178,6 +196,7 @@ impl App {
         crate::theme::apply(&cc.egui_ctx);
         let latest = Arc::new(AtomicU64::new(0));
         let mut kb = Keyboard::new(cc.egui_ctx.clone(), path.clone());
+        let mouse = Mouse::new(cc.egui_ctx.clone(), path.clone());
         let settings_path = path.with_file_name("ui-settings.ini");
         let cfg = settings::load(&settings_path);
         kb.import(&cfg);
@@ -192,7 +211,7 @@ impl App {
             tl_height: 270.0, tab: Tab::Keyboard, globals: Globals::default(), error: None,
             sb: Sb { active: None, frozen: (0, 0), view0: (0, 0), press_x: 0.0, extra: 0.0 },
             area_drag: None, pan_target: 0.0, pan_applied: i64::MIN, hand: None, hover_menu: None, hover_menu_prev: None, hl: None,
-            hover_bar: None, hover_time: None, kb, settings_path, last_saved: String::new(), last_save: Instant::now(), last_refresh: Instant::now(),
+            hover_bar: None, hover_time: None, kb, mouse, settings_path, last_saved: String::new(), last_save: Instant::now(), last_refresh: Instant::now(),
         };
         if let Some(s) = g("app.bar_sel").and_then(sel_from_str) { app.bar_sel = s; }
         if let Some(s) = g("app.snap_sel").and_then(sel_from_str) { app.snap_sel = s; }
@@ -690,6 +709,20 @@ impl App {
         }
         let clip = ui.painter_at(area);
 
+        // hachures : futur (après maintenant) et passé sans données (avant le premier enregistrement)
+        if self.view_init {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            if now < v1 {
+                let x0 = xof(now).clamp(area.min.x, area.max.x);
+                hatch(&clip, Rect::from_min_max(pos2(x0, area.min.y), pos2(area.max.x, area.max.y)));
+            }
+            let first = self.data_range.0;
+            if first > 0 && first > v0 {
+                let x1 = xof(first).clamp(area.min.x, area.max.x);
+                hatch(&clip, Rect::from_min_max(pos2(area.min.x, area.min.y), pos2(x1, area.max.y)));
+            }
+        }
+
         let acands = [(1, Unit::Min), (5, Unit::Min), (15, Unit::Min), (30, Unit::Min), (1, Unit::Hour), (3, Unit::Hour), (6, Unit::Hour),
             (12, Unit::Hour), (1, Unit::Day), (2, Unit::Day), (1, Unit::Week), (1, Unit::Month), (3, Unit::Month), (1, Unit::Year)];
         let atick = acands.iter().map(|c| Step::new(c.0, c.1)).find(|s| s.secs() as f64 / spp >= 78.0).unwrap_or(Step::new(1, Unit::Year));
@@ -1131,21 +1164,20 @@ impl App {
     }
 
     fn main_zone(&mut self, ui: &mut Ui, r: Rect) {
+        let (v0, v1) = self.view;
+        let (period, empty) = match self.selection {
+            Some((s0, s1)) => { let (a, b) = (s0.max(v0), s1.min(v1)); if b > a { ((a, b), false) } else { ((0, 1), true) } }
+            None => ((v0, v1), false),
+        };
+        let colors: HashMap<i64, Color32> = self.apps.keys().map(|k| (*k, self.app_color(*k))).collect();
         match self.tab {
             Tab::Keyboard => {
-                let (v0, v1) = self.view;
-                let (period, empty) = match self.selection {
-                    Some((s0, s1)) => { let (a, b) = (s0.max(v0), s1.min(v1)); if b > a { ((a, b), false) } else { ((0, 1), true) } }
-                    None => ((v0, v1), false),
-                };
-                let colors: HashMap<i64, Color32> = self.apps.keys().map(|k| (*k, self.app_color(*k))).collect();
                 let env = KbEnv { period, empty, data_range: self.data_range, hidden: &self.hidden, apps: &self.apps, colors: &colors };
                 self.kb.ui(ui, r, &env);
             }
             Tab::Mouse => {
-                ui.painter().rect_filled(r, 0.0, BG0);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Souris : bientôt disponible", FontId::proportional(16.0), TEXT_DIM);
-                self.mouse.ui(ui, r);
+                let env = MouseEnv { period, empty, data_range: self.data_range, hidden: &self.hidden, apps: &self.apps, colors: &colors };
+                self.mouse.ui(ui, r, &env);
             }
         }
     }
