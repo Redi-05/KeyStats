@@ -164,10 +164,11 @@ fn detail(c: &Connection, sel: DetailSel, from: i64, to: i64, hidden: &[i64]) ->
 }
 
 
-// ---------- Souris : heatmap des clics ----------
+// ---------- Souris : heatmap + statistiques ----------
 
 pub enum MReq {
-    Cells { from: i64, to: i64, hidden: Vec<i64> },
+    /// btn : 0 = tous les clics, 1 = gauche, 2 = droit, 3 = milieu
+    Cells { from: i64, to: i64, hidden: Vec<i64>, btn: u8 },
 }
 
 pub enum MMsg {
@@ -176,13 +177,61 @@ pub enum MMsg {
 
 pub struct MouseResult {
     pub cells: Vec<CellCount>,
-    pub grid: (i64, i64),          // (colonnes, lignes) de meta.grid
+    pub grid: (i64, i64),           // (colonnes, lignes) de meta.grid
     pub screen: Option<(i64, i64)>, // (vw, vh) de meta.screen
+    pub total: i64,                 // clics (L, R, M, X1, X2) sur la période
+    pub buttons: Vec<(String, i64)>, // tous les boutons + molette
+    pub apps: Vec<(i64, i64)>,      // top logiciels (id, clics)
+    pub span: i64,                  // durée de la période, en secondes
 }
 
 pub struct CellCount {
     pub cell: i64,
     pub n: i64,
+}
+
+fn pairs(c: &Connection, sql: &str, t0: i64, t1: i64) -> Vec<(String, i64)> {
+    let mut out = vec![];
+    if let Ok(mut st) = c.prepare(sql) {
+        if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+            for row in rows.flatten() { out.push(row); }
+        }
+    }
+    out
+}
+
+/// Cases de la grille actuelle : les clics de l'ancienne grille 64x36 (res=0, données d'avant la migration)
+/// sont répartis équitablement sur les cases de la grille actuelle qu'ils recouvrent.
+fn mouse_cells(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64], btn: u8) -> Vec<CellCount> {
+    let (gw, gh) = (grid.0.max(1), grid.1.max(1));
+    let btn_in = match btn { 1 => "'L'", 2 => "'R'", 3 => "'M'", _ => "'L','R','M','A'" };
+    let f = flt(hidden);
+    let mut acc = vec![0i64; (gw * gh) as usize];
+    let sql = format!("SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res=1 AND btn IN ({btn_in}){f} GROUP BY cell");
+    if let Ok(mut st) = c.prepare(&sql) {
+        if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+            for (cell, n) in rows.flatten() { if cell >= 0 && (cell as usize) < acc.len() { acc[cell as usize] += n; } }
+        }
+    }
+    let (sx, sy) = ((gw / 64).max(1), (gh / 36).max(1));
+    let parts = sx * sy;
+    let sql0 = format!("SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res=0 AND btn IN ({btn_in}){f} GROUP BY cell");
+    if let Ok(mut st) = c.prepare(&sql0) {
+        if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+            for (cell, n) in rows.flatten() {
+                if cell < 0 { continue; }
+                let (ocol, orow) = (cell % 64, cell / 64);
+                for k in 0..parts {
+                    let (dx, dy) = (k % sx, k / sx);
+                    let (nc, nr) = (ocol * sx + dx, orow * sy + dy);
+                    if nc < gw && nr < gh {
+                        acc[(nr * gw + nc) as usize] += n / parts + if k < n % parts { 1 } else { 0 };
+                    }
+                }
+            }
+        }
+    }
+    acc.into_iter().enumerate().filter(|(_, n)| *n > 0).map(|(i, n)| CellCount { cell: i as i64, n }).collect()
 }
 
 pub fn spawn_mouse(
@@ -194,7 +243,6 @@ pub fn spawn_mouse(
     let (mtx, mrx) = channel::<MMsg>();
     std::thread::Builder::new().name("db-mouse".into()).spawn(move || {
         let conn = match keystats_db::open_readonly(&path) { Ok(c) => c, Err(_) => return };
-        // grille et écran par défaut, remplacés par meta si présents
         let mut grid = (keystats_db::GRID_W, keystats_db::GRID_H);
         let mut screen: Option<(i64, i64)> = None;
         if let Ok((g, s)) = conn.query_row(
@@ -211,24 +259,23 @@ pub fn spawn_mouse(
                 if p.len() == 4 { screen = Some((p[2], p[3])); }
             }
         }
-        while let Ok((id, r)) = req_rx.recv() {
+        while let Ok((mut id, mut r)) = req_rx.recv() {
+            while let Ok((i2, r2)) = req_rx.try_recv() { id = i2; r = r2; }
             if latest.load(Ordering::Relaxed) > id { continue; }
-            let MReq::Cells { from, to, hidden } = r;
-            // click_b : buckets de 10 s (t = epoch/10), res=1 = grille actuelle
+            let MReq::Cells { from, to, hidden, btn } = r;
             let (t0, t1) = (from.div_euclid(10), to.div_euclid(10) + 1);
-            let sql = format!(
-                "SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res=1 AND btn IN ('L','R','M','A'){} GROUP BY cell",
-                flt(&hidden)
-            );
-            let mut cells = Vec::new();
+            let cells = mouse_cells(&conn, grid, t0, t1, &hidden, btn);
+            let f = flt(&hidden);
+            let buttons = pairs(&conn, &format!("SELECT btn, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2{f} GROUP BY btn"), t0, t1);
+            let total: i64 = buttons.iter().filter(|(b, _)| matches!(b.as_str(), "L" | "R" | "M" | "X1" | "X2")).map(|(_, n)| *n).sum();
+            let mut apps: Vec<(i64, i64)> = vec![];
+            let sql = format!("SELECT app, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ('L','R','M','X1','X2'){f} GROUP BY app ORDER BY 2 DESC LIMIT 10");
             if let Ok(mut st) = conn.prepare(&sql) {
-                if let Ok(rows) = st.query_map(params![t0, t1], |r| {
-                    Ok(CellCount { cell: r.get(0)?, n: r.get(1)? })
-                }) {
-                    for row in rows.flatten() { cells.push(row); }
+                if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+                    for row in rows.flatten() { apps.push(row); }
                 }
             }
-            let _ = mtx.send(MMsg::Cells(MouseResult { cells, grid, screen }));
+            let _ = mtx.send(MMsg::Cells(MouseResult { cells, grid, screen, total, buttons, apps, span: to - from }));
             ctx.request_repaint();
         }
     }).expect("thread");
