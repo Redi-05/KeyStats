@@ -1,41 +1,25 @@
 #![windows_subsystem = "windows"]
-//! Collecteur KeyStats : icône de zone de notification + hooks + écriture par lots.
-//! Un clic sur l'icône lance `keystats-ui.exe` (situé à côté de cet exécutable).
+//! Enregistreur KeyStats : hooks clavier/souris + écriture par lots. Aucune interface :
+//! l'icône et le menu de la barre des tâches sont gérés par `keystats-tray`.
+//! Arrêt en douceur : `keystats-tray` signale l'évènement nommé `STOP_EVENT` ; le worker écrit alors
+//! les dernières données avant de s'arrêter (aucune perte).
 
 mod hooks;
 mod worker;
 mod winapp;
-mod autostart;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use tray_icon::{menu::{Menu, MenuEvent, MenuItem}, Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub static QUIT: AtomicBool = AtomicBool::new(false);
+const STOP_EVENT: &str = "Local\\KeyStatsCoreStop";
 
 fn log(msg: &str) {
     use std::io::Write;
     let p = keystats_db::default_path().with_file_name("error.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "[{}] {msg}", keystats_db::now_secs());
-    }
-}
-
-fn icon() -> Icon {
-    let (w, h) = (32u32, 32u32);
-    let mut px = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h { for x in 0..w {
-        let edge = x < 2 || y < 2 || x >= w - 2 || y >= h - 2;
-        let c = if edge { [0x00, 0xcc, 0xff, 0xff] } else { [0x2b, 0x2d, 0x31, 0xff] };
-        px.extend_from_slice(&c);
-    }}
-    Icon::from_rgba(px, w, h).expect("icône")
-}
-
-fn launch_ui() {
-    if let Ok(exe) = std::env::current_exe() {
-        let ui = exe.with_file_name("keystats-ui.exe");
-        let _ = std::process::Command::new(ui).spawn(); // l'UI gère elle-même l'instance unique
     }
 }
 
@@ -57,23 +41,18 @@ fn main() {
     };
     std::thread::Builder::new().name("writer".into()).spawn(move || worker::run(conn, rx)).unwrap();
 
-    let menu = Menu::new();
-    let open = MenuItem::new("Ouvrir", true, None);
-    let auto = tray_icon::menu::CheckMenuItem::new("Lancer au démarrage de Windows", true, autostart::is_enabled(), None);
-    let quit = MenuItem::new("Quitter", true, None);
-    let _ = menu.append_items(&[&open, &auto, &quit]);
-    let (open_id, auto_id, quit_id) = (open.id().clone(), auto.id().clone(), quit.id().clone());
-    let _tray = TrayIconBuilder::new().with_icon(icon()).with_tooltip("KeyStats").with_menu(Box::new(menu))
-        .with_menu_on_left_click(false).build().expect("tray");
-
-    TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { launch_ui(); }
-    }));
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        if e.id == open_id { launch_ui(); }
-        else if e.id == auto_id { autostart::set(!autostart::is_enabled()); }
-        else if e.id == quit_id { QUIT.store(true, Ordering::SeqCst); unsafe { PostQuitMessage(0) }; }
-    }));
+    // Les hooks bas niveau exigent une boucle de messages sur ce thread. On crée d'abord sa file de messages,
+    // puis un thread attend le signal d'arrêt et envoie WM_QUIT à ce thread.
+    let main_thread = unsafe { GetCurrentThreadId() };
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+    }
+    std::thread::spawn(move || unsafe {
+        let Ok(h) = CreateEventW(None, false, false, &HSTRING::from(STOP_EVENT)) else { return };
+        WaitForSingleObject(h, INFINITE);
+        let _ = PostThreadMessageW(main_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+    });
 
     unsafe {
         let mut msg = MSG::default();
@@ -82,6 +61,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    log("arrêt demandé");
     hooks::shutdown(); // le worker flush puis s'arrête
     std::thread::sleep(std::time::Duration::from_millis(600));
 }
