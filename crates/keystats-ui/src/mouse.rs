@@ -1,19 +1,19 @@
 //! Onglet Souris : heatmap des clics (grille 128x72, anciennes données incluses) + panneau de stats.
-//! Interactions : survol (stats de la case), drag = sélection d'une zone, Ctrl = multi-sélection,
-//! clic sur la case sélectionnée / zone vide / Échap / clic droit = désélection.
+//! Interactions : survol (stats + info-bulle de la case), drag = sélection d'une zone, Ctrl = multi-sélection,
+//! clic sur la sélection / zone vide / Échap / clic droit = désélection.
 use crate::data::AppMeta;
 use crate::icons::Icon;
 use crate::keydata::{self, HeatResult, MMsg, MReq, StatsResult};
 use crate::theme::*;
-use crate::ui_extra::combo;
-use crate::widgets::{icon_toggle, H};
+use crate::ui_extra::{check_row, combo};
+use crate::widgets::{clicked_outside, icon_toggle, popup, H};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Stroke, Ui};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const SCALES: [&str; 4] = ["Linéaire", "Logarithmique", "Racine carrée", "Par rang"];
-const BTN_LABELS: [&str; 4] = ["Tous les clics", "Clic gauche", "Clic droit", "Clic milieu"];
+const CLICK_TYPES: [&str; 3] = ["Clic gauche", "Clic droit", "Clic milieu"];
 const RH: f32 = 19.0;
 
 pub struct MouseEnv<'a> {
@@ -36,9 +36,10 @@ pub struct Mouse {
     last_sq: Option<((i64, i64), Vec<i64>, u8, Vec<i64>)>,
     last_send: Instant,
     last_full: Instant,
+    /// types de clic pris en compte (bits : 1 gauche, 2 droit, 4 milieu)
     btn: u8,
+    filter_open: bool,
     scale: usize,
-    filter_mode: bool,
     sel: HashSet<i64>,
     press: Option<Press>,
 }
@@ -49,7 +50,7 @@ impl Mouse {
         Self {
             tx, rx, heat: None, stats: None, last_hq: None, last_sq: None,
             last_send: Instant::now() - Duration::from_secs(10), last_full: Instant::now(),
-            btn: 0, scale: 2, filter_mode: false, sel: HashSet::new(), press: None,
+            btn: 7, filter_open: false, scale: 2, sel: HashSet::new(), press: None,
         }
     }
 
@@ -92,21 +93,16 @@ impl Mouse {
         let panel = Rect::from_min_max(pos2(r.max.x - panel_w, r.min.y), r.max);
         let aside = Rect::from_min_max(pos2(main.min.x, main.min.y + 38.0), main.max);
         let fb = Rect::from_min_size(pos2(main.max.x - H - 8.0, main.min.y + 8.0), vec2(H, H));
-        let sb = Rect::from_min_size(pos2(fb.min.x - 8.0 - 150.0, fb.min.y), vec2(150.0, H));
-        let abtn = |i: usize| Rect::from_min_size(pos2(fb.max.x - 108.0, fb.max.y + 6.0 + i as f32 * (H + 4.0)), vec2(108.0, H));
-        let mut btn_rects = vec![fb, sb];
-        if self.filter_mode { for i in 0..4 { btn_rects.push(abtn(i)); } }
+        let (lx, ly, lw) = (main.min.x + 8.0, main.min.y + 8.0, 180.0_f32);
+        let scb = Rect::from_min_size(pos2(lx + lw + 12.0, ly), vec2(120.0, H));
 
         ui.painter().rect_filled(main, 0.0, BG0);
 
-        let Some((cols, rows, screen, dense, legacy)) = self.heat.as_ref().map(|h| {
+        let Some((cols, rows, screen, dense)) = self.heat.as_ref().map(|h| {
             let (cols, rows) = (h.grid.0.max(1) as usize, h.grid.1.max(1) as usize);
             let mut dense = vec![0i64; cols * rows];
-            let mut legacy = vec![false; cols * rows];
-            for c in &h.cells {
-                if c.cell >= 0 && (c.cell as usize) < dense.len() { dense[c.cell as usize] = c.n; legacy[c.cell as usize] = c.legacy; }
-            }
-            (cols, rows, h.screen, dense, legacy)
+            for c in &h.cells { if c.cell >= 0 && (c.cell as usize) < dense.len() { dense[c.cell as usize] = c.n; } }
+            (cols, rows, h.screen, dense)
         }) else {
             ui.painter().text(main.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
             return;
@@ -133,7 +129,6 @@ impl Mouse {
             let row = ys.partition_point(|y| *y <= pp.y).saturating_sub(1).min(rows - 1);
             (col, row)
         };
-        let (sx, sy) = ((cols / 64).max(1), (rows / 36).max(1));
 
         // interactions
         let ptr = ctx.input(|i| i.pointer.hover_pos());
@@ -141,7 +136,7 @@ impl Mouse {
             i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.ctrl || i.modifiers.command,
             i.key_pressed(egui::Key::Escape), i.pointer.button_pressed(egui::PointerButton::Secondary),
         ));
-        let on_btn = ptr.map_or(false, |pp| btn_rects.iter().any(|b| b.contains(pp)));
+        let on_btn = ptr.map_or(false, |pp| fb.contains(pp) || scb.contains(pp));
         let over_map = ui.rect_contains_pointer(area) && !on_btn;
         let in_aside = ui.rect_contains_pointer(aside) && !on_btn;
         if esc || (sec && in_aside) { self.sel.clear(); self.press = None; }
@@ -159,29 +154,30 @@ impl Mouse {
                     if cur != pr.anchor { pr.moved = true; }
                     if pr.moved {
                         let mut s = pr.base.clone();
-                        s.extend(rect_cells(pr.anchor, cur, cols, rows, &legacy, sx, sy));
+                        s.extend(rect_cells(pr.anchor, cur, cols));
                         self.sel = s;
                     }
                 }
             } else {
                 if !pr.moved {
-                    let blk = block_cells(pr.anchor.0, pr.anchor.1, cols, rows, &legacy, sx, sy);
+                    let one = (pr.anchor.1 * cols + pr.anchor.0) as i64;
                     if pr.ctrl {
                         let mut s = pr.base.clone();
-                        if blk.iter().all(|c| s.contains(c)) { for c in &blk { s.remove(c); } } else { s.extend(blk); }
+                        if !s.remove(&one) { s.insert(one); }
                         self.sel = s;
-                    } else if self.sel == blk { self.sel.clear(); } else { self.sel = blk; }
+                    } else if self.sel.len() == 1 && self.sel.contains(&one) { self.sel.clear(); }
+                    else { self.sel = HashSet::from([one]); }
                 }
                 self.press = None;
             }
         }
         if self.press.as_ref().map_or(false, |p| p.moved) { ctx.set_cursor_icon(CursorIcon::Crosshair); }
 
-        let hover_blk = if over_map { ptr.map(|pp| { let (c, rw) = cell_at(pp); block_of(c, rw, cols, &legacy, sx, sy) }) } else { None };
+        let hover = if over_map { ptr.map(|pp| cell_at(pp)) } else { None };
 
         // cases dont on affiche les stats : sélection, sinon case survolée, sinon tout
         let mut shown: Vec<i64> = if !self.sel.is_empty() { self.sel.iter().copied().collect() }
-            else if let Some((c0, r0, _, _)) = hover_blk { block_cells(c0, r0, cols, rows, &legacy, sx, sy).into_iter().collect() }
+            else if let Some((c, rw)) = hover { vec![(rw * cols + c) as i64] }
             else { vec![] };
         shown.sort();
         let sq = ((from, to), hid.clone(), self.btn, shown.clone());
@@ -230,15 +226,12 @@ impl Mouse {
                 if !has(c + 1, rw) { p.line_segment([rc.right_top(), rc.right_bottom()], stroke); }
             }
         }
-        // case survolée (pour l'ancien données : le bloc 2x2 d'origine)
-        if let Some((c0, r0, bw, bh)) = hover_blk {
-            let a = cell_rect(c0, r0);
-            let b = cell_rect((c0 + bw - 1).min(cols - 1), (r0 + bh - 1).min(rows - 1));
-            p.rect_stroke(Rect::from_min_max(a.min, b.max), 0.0, Stroke::new(1.5_f32, Color32::WHITE));
+        // case survolée
+        if let Some((c, rw)) = hover {
+            p.rect_stroke(cell_rect(c, rw), 0.0, Stroke::new(1.5_f32, Color32::WHITE));
         }
 
-        // légende en haut à gauche (comme le clavier)
-        let (lx, ly, lw) = (main.min.x + 8.0, main.min.y + 8.0, 180.0_f32);
+        // légende (dégradé) en haut à gauche, menu d'échelle juste à sa droite (comme le clavier)
         for i in 0..60 {
             let x = lx + lw * i as f32 / 60.0;
             p.rect_filled(Rect::from_min_size(pos2(x, ly), vec2(lw / 60.0 + 0.6, 10.0)), 0.0, heat(i as f32 / 59.0));
@@ -247,52 +240,51 @@ impl Mouse {
         p.text(pos2(lx, ly + 13.0), Align2::LEFT_TOP, "0", lf.clone(), TEXT_DIM);
         p.text(pos2(lx + lw / 2.0, ly + 13.0), Align2::CENTER_TOP, fmt_compact(unnorm(self.scale, 0.5, max, &sorted)), lf.clone(), TEXT_DIM);
         p.text(pos2(lx + lw, ly + 13.0), Align2::RIGHT_TOP, fmt_compact(max), lf, TEXT_DIM);
+        combo(ui, Id::new("mouse_scale"), scb, &SCALES, &mut self.scale);
 
-        // échelle (menu déroulant) et filtre de bouton, en haut à droite
-        combo(ui, Id::new("mouse_scale"), sb, &SCALES, &mut self.scale);
-        if icon_toggle(ui, Id::new("mouse_filter"), fb, Icon::Filter, "Filtrer par bouton", self.filter_mode) {
-            self.filter_mode = !self.filter_mode;
+        // filtre de type de clic : icône filtre + menu déroulant de cases à cocher
+        if icon_toggle(ui, Id::new("mouse_filter"), fb, Icon::Filter, "Types de clic", self.filter_open) {
+            self.filter_open = !self.filter_open;
         }
-        if self.filter_mode {
-            for i in 0..4 {
-                if flat_opt(ui, Id::new(("mouse_btn", i)), abtn(i), BTN_LABELS[i], self.btn == i as u8) { self.btn = i as u8; }
+        if self.filter_open {
+            let mut mask = self.btn;
+            let (_, prect) = popup(&ctx, Id::new("mouse_filter_pop"), Align2::RIGHT_TOP, pos2(fb.max.x, fb.max.y + 2.0), |ui| {
+                for (i, label) in CLICK_TYPES.iter().enumerate() {
+                    let bit = 1u8 << i;
+                    let mut on = mask & bit != 0;
+                    if check_row(ui, 130.0, label, &mut on) { if on { mask |= bit; } else { mask &= !bit; } }
+                }
+            });
+            self.btn = mask;
+            if clicked_outside(&ctx, &[prect, fb]) { self.filter_open = false; }
+        }
+
+        // info-bulle discrète : nombre de clics de la case survolée
+        if let (Some(pp), Some((c, rw))) = (ptr, hover) {
+            let n = dense[rw * cols + c];
+            if n > 0 {
+                egui::Area::new(Id::new("mouse_tip")).order(egui::Order::Tooltip).interactable(false)
+                    .fixed_pos(pp + vec2(14.0, 16.0)).show(&ctx, |ui| {
+                        egui::Frame::none().fill(BG2).stroke(st(EDGE)).inner_margin(egui::Margin::symmetric(6.0, 3.0)).show(ui, |ui| {
+                            ui.label(egui::RichText::new(format!("{} clics", fmt_int(n))).size(11.0).color(TEXT));
+                        });
+                    });
             }
         }
 
         // panneau de stats
         let (title, sub) = if !self.sel.is_empty() { ("Sélection".to_string(), format!("{} cases", self.sel.len())) }
-            else if let Some((c0, r0, _, _)) = hover_blk { ("Case".to_string(), format!("{} · {}", c0, r0)) }
+            else if let Some((c, rw)) = hover { ("Case".to_string(), format!("{} · {}", c, rw)) }
             else { ("Statistiques globales".to_string(), String::new()) };
         panel_ui(&ui.painter_at(panel), panel, &title, &sub, self.stats.as_ref(), env, shown.is_empty());
     }
 }
 
-fn flat_opt(ui: &mut Ui, id: Id, rect: Rect, label: &str, active: bool) -> bool {
-    let r = ui.interact(rect, id, egui::Sense::click());
-    let col = edge(ui.ctx(), id, rect, r.hovered() || active);
-    ui.painter().rect_filled(rect, 0.0, if active { Color32::from_rgb(0, 62, 80) } else { BG0 });
-    ui.painter().rect_stroke(rect, 0.0, st(col));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), TEXT);
-    r.clicked()
-}
-
-// ---------- blocs (les anciennes données forment des blocs 2x2 : survol et sélection les prennent entiers) ----------
-fn block_of(col: usize, row: usize, cols: usize, legacy: &[bool], sx: usize, sy: usize) -> (usize, usize, usize, usize) {
-    if legacy[row * cols + col] { (col - col % sx, row - row % sy, sx, sy) } else { (col, row, 1, 1) }
-}
-
-fn block_cells(col: usize, row: usize, cols: usize, rows: usize, legacy: &[bool], sx: usize, sy: usize) -> HashSet<i64> {
-    let (c0, r0, bw, bh) = block_of(col, row, cols, legacy, sx, sy);
-    let mut s = HashSet::new();
-    for r in r0..(r0 + bh).min(rows) { for c in c0..(c0 + bw).min(cols) { s.insert((r * cols + c) as i64); } }
-    s
-}
-
-fn rect_cells(a: (usize, usize), b: (usize, usize), cols: usize, rows: usize, legacy: &[bool], sx: usize, sy: usize) -> HashSet<i64> {
+fn rect_cells(a: (usize, usize), b: (usize, usize), cols: usize) -> HashSet<i64> {
     let (c0, c1) = (a.0.min(b.0), a.0.max(b.0));
     let (r0, r1) = (a.1.min(b.1), a.1.max(b.1));
     let mut s = HashSet::new();
-    for r in r0..=r1 { for c in c0..=c1 { s.extend(block_cells(c, r, cols, rows, legacy, sx, sy)); } }
+    for r in r0..=r1 { for c in c0..=c1 { s.insert((r * cols + c) as i64); } }
     s
 }
 
@@ -353,9 +345,9 @@ fn panel_ui(p: &egui::Painter, rect: Rect, title: &str, sub: &str, stats: Option
         .iter().map(|(l, k)| (*l, get(k))).filter(|(_, n)| *n > 0).collect();
     let wheel: Vec<(&str, i64)> = [("Haut", "WU"), ("Bas", "WD"), ("Gauche", "WL"), ("Droite", "WR")]
         .iter().map(|(l, k)| (*l, get(k))).filter(|(_, n)| *n > 0).collect();
-    for (title, rows) in [("Boutons", &clicks), ("Molette", &wheel)] {
+    for (name, rows) in [("Boutons", &clicks), ("Molette", &wheel)] {
         if rows.is_empty() || y > bottom - 40.0 { continue; }
-        head(p, x0, &mut y, title);
+        head(p, x0, &mut y, name);
         let max = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
         for (label, n) in rows.iter() {
             if y > bottom - RH { break; }

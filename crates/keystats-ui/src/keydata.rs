@@ -166,7 +166,7 @@ fn detail(c: &Connection, sel: DetailSel, from: i64, to: i64, hidden: &[i64]) ->
 
 // ---------- Souris : heatmap + statistiques ----------
 
-/// Filtre de bouton : 0 = tous les clics, 1 = gauche, 2 = droit, 3 = milieu.
+/// Types de clic pris en compte (masque de bits) : 1 = gauche, 2 = droit, 4 = milieu. 7 = tous.
 pub type MouseBtn = u8;
 
 pub enum MReq {
@@ -183,8 +183,6 @@ pub enum MMsg {
 pub struct CellCount {
     pub cell: i64,
     pub n: i64,
-    /// Case alimentée uniquement par d'anciennes données (grille 64x36, répartie sur la grille actuelle).
-    pub legacy: bool,
 }
 
 pub struct HeatResult {
@@ -201,11 +199,14 @@ pub struct StatsResult {
     pub press: Option<(f64, f64, bool)>, // (moyenne ms, total ms, estimé) ; None pour une sélection de cases
 }
 
-fn btn_codes(btn: MouseBtn) -> &'static str {
-    match btn { 1 => "'L'", 2 => "'R'", 3 => "'M'", _ => "'L','R','M','A'" }
-}
-fn btn_name(btn: MouseBtn) -> Option<&'static str> {
-    match btn { 1 => Some("L"), 2 => Some("R"), 3 => Some("M"), _ => None }
+/// Liste SQL des boutons retenus ; `extra` (anciens clics, boutons latéraux) n'est ajouté que si les trois types sont actifs.
+fn btn_list(mask: MouseBtn, extra: &str) -> String {
+    let mut v: Vec<&str> = vec![];
+    if mask & 1 != 0 { v.push("'L'"); }
+    if mask & 2 != 0 { v.push("'R'"); }
+    if mask & 4 != 0 { v.push("'M'"); }
+    if mask & 7 == 7 && !extra.is_empty() { v.push(extra); }
+    if v.is_empty() { "'-'".to_string() } else { v.join(",") }
 }
 
 fn pairs(c: &Connection, sql: &str, t0: i64, t1: i64) -> Vec<(String, i64)> {
@@ -234,9 +235,9 @@ fn spread(gw: i64, gh: i64, cell: i64, n: i64, mut add: impl FnMut(usize, i64)) 
 fn heat_query(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64], btn: MouseBtn) -> Vec<CellCount> {
     let (gw, gh) = (grid.0.max(1), grid.1.max(1));
     let len = (gw * gh) as usize;
-    let (codes, f) = (btn_codes(btn), flt(hidden));
-    let (mut new, mut old) = (vec![0i64; len], vec![0i64; len]);
-    for (res, acc) in [(1, &mut new), (0, &mut old)] {
+    let (codes, f) = (btn_list(btn, "'A'"), flt(hidden));
+    let mut acc = vec![0i64; len];
+    for res in [1, 0] {
         let sql = format!("SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res={res} AND btn IN ({codes}){f} GROUP BY cell");
         if let Ok(mut st) = c.prepare(&sql) {
             if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
@@ -250,31 +251,27 @@ fn heat_query(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64]
             }
         }
     }
-    (0..len).filter_map(|i| {
-        let n = new[i] + old[i];
-        if n > 0 { Some(CellCount { cell: i as i64, n, legacy: new[i] == 0 }) } else { None }
-    }).collect()
+    acc.into_iter().enumerate().filter(|(_, n)| *n > 0).map(|(i, n)| CellCount { cell: i as i64, n }).collect()
 }
 
 fn stats_query(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64], btn: MouseBtn, cells: &[i64], span: i64) -> StatsResult {
     let f = flt(hidden);
     let (gw, gh) = (grid.0.max(1), grid.1.max(1));
-    let name = btn_name(btn);
     if cells.is_empty() {
         // global : table mouse_b (molette et durées d'appui comprises)
         let mut buttons = pairs(c, &format!("SELECT btn, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2{f} GROUP BY btn"), t0, t1);
-        if let Some(nm) = name { buttons.retain(|(b, _)| b == nm); }
+        if btn & 7 != 7 {
+            buttons.retain(|(b, _)| (btn & 1 != 0 && b == "L") || (btn & 2 != 0 && b == "R") || (btn & 4 != 0 && b == "M"));
+        }
         let total: i64 = buttons.iter().filter(|(b, _)| matches!(b.as_str(), "L" | "R" | "M" | "X1" | "X2" | "A")).map(|(_, n)| *n).sum();
-        let codes = match name { Some("L") => "'L'", Some("R") => "'R'", Some("M") => "'M'", _ => "'L','R','M','X1','X2','A'" };
         let mut apps: Vec<(i64, i64)> = vec![];
-        let sql = format!("SELECT app, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ({codes}){f} GROUP BY app ORDER BY 2 DESC LIMIT 10");
+        let sql = format!("SELECT app, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ({}){f} GROUP BY app ORDER BY 2 DESC LIMIT 10", btn_list(btn, "'X1','X2','A'"));
         if let Ok(mut st) = c.prepare(&sql) {
             if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
                 for row in rows.flatten() { apps.push(row); }
             }
         }
-        let pcodes = match name { Some("L") => "'L'", Some("R") => "'R'", Some("M") => "'M'", _ => "'L','R','M','X1','X2'" };
-        let psql = format!("SELECT COALESCE(SUM(p_sum),0), COALESCE(SUM(p_n),0), COALESCE(SUM(CASE WHEN p_n=0 THEN n ELSE 0 END),0) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ({pcodes}){f}");
+        let psql = format!("SELECT COALESCE(SUM(p_sum),0), COALESCE(SUM(p_n),0), COALESCE(SUM(CASE WHEN p_n=0 THEN n ELSE 0 END),0) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ({}){f}", btn_list(btn, "'X1','X2'"));
         let press = c.query_row(&psql, params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
             .ok()
             .and_then(|(s, n, legacy)| if n > 0 {
@@ -285,7 +282,7 @@ fn stats_query(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64
     } else {
         // sélection de cases : table click_b (position des clics) ; pas de durée par case dans la base
         let set: HashSet<i64> = cells.iter().copied().collect();
-        let sql = format!("SELECT btn, app, cell, res, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND btn IN ({}){f} GROUP BY btn, app, cell, res", btn_codes(btn));
+        let sql = format!("SELECT btn, app, cell, res, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND btn IN ({}){f} GROUP BY btn, app, cell, res", btn_list(btn, "'A'"));
         let mut by_btn: HashMap<String, i64> = HashMap::new();
         let mut by_app: HashMap<i64, i64> = HashMap::new();
         if let Ok(mut st) = c.prepare(&sql) {
