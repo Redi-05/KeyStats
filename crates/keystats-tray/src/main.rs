@@ -14,6 +14,9 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
+
 
 const NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED: u32 = 0x0000_0008;
@@ -55,8 +58,19 @@ fn start_collector(dir: &Path, name: &str) {
 
 /// Arrêt en douceur (WM_CLOSE) puis, au bout de 3 s, forcé. L'enregistreur écrit toutes les 60 s :
 /// un arrêt forcé peut perdre au plus la dernière minute.
+
+fn signal_core_stop() {
+    unsafe {
+        if let Ok(h) = CreateEventW(None, false, false, &HSTRING::from("Local\\KeyStatsCoreStop")) {
+            let _ = SetEvent(h);
+            let _ = CloseHandle(h); // sinon le signal resterait actif et arrêterait le prochain démarrage
+        }
+    }
+}
+
+
 fn stop_collector(name: &str) {
-    let _ = Command::new("taskkill").args(["/IM", name]).creation_flags(NO_WINDOW).output();
+    signal_core_stop();
     for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(300));
         if !is_running(name) { return; }

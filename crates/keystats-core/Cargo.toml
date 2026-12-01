@@ -6,7 +6,6 @@ edition = "2021"
 [dependencies]
 keystats-db = { path = "../keystats-db" }
 rusqlite = "0.32"
-tray-icon = "0.19"
 
 [dependencies.windows]
 version = "0.58"
