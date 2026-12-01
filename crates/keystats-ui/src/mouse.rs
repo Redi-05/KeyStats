@@ -1,82 +1,75 @@
-//! Onglet Souris : heatmap des clics (grille 128x72, anciennes données incluses) + statistiques.
-//! Barre d'outils : filtre par bouton, échelle linéaire / racine. Panneau latéral : total, boutons, molette, logiciels.
+//! Onglet Souris : heatmap des clics (grille 128x72, anciennes données incluses) + panneau de stats.
+//! Interactions : survol (stats + info-bulle de la case), drag = sélection d'une zone, Ctrl = multi-sélection,
+//! clic sur la sélection / zone vide / Échap / clic droit = désélection.
 use crate::data::AppMeta;
+use crate::icons::Icon;
+use crate::keydata::{self, HeatResult, MMsg, MReq, StatsResult};
 use crate::theme::*;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Id, Painter, Rect, Sense, Ui};
-use std::collections::HashMap;
+use crate::ui_extra::{check_row, combo};
+use crate::widgets::{clicked_outside, icon_toggle, popup, H};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Id, Rect, Stroke, Ui};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
 
-const PALETTE: [Color32; 5] = [
-    Color32::from_rgb(0, 170, 205),
-    Color32::from_rgb(245, 90, 60),
-    Color32::from_rgb(250, 205, 70),
-    Color32::from_rgb(140, 120, 230),
-    Color32::from_rgb(90, 200, 130),
-];
+const SCALES: [&str; 4] = ["Linéaire", "Logarithmique", "Racine carrée", "Par rang"];
+const CLICK_TYPES: [&str; 3] = ["Clic gauche", "Clic droit", "Clic milieu"];
+const RH: f32 = 19.0;
 
 pub struct MouseEnv<'a> {
     pub period: (i64, i64),
     pub empty: bool,
     pub data_range: (i64, i64),
-    pub hidden: &'a std::collections::HashSet<i64>,
+    pub hidden: &'a HashSet<i64>,
     pub apps: &'a HashMap<i64, AppMeta>,
     pub colors: &'a HashMap<i64, Color32>,
 }
 
+struct Press { anchor: (usize, usize), base: HashSet<i64>, moved: bool, ctrl: bool }
+
 pub struct Mouse {
-    tx: std::sync::mpsc::Sender<(u64, crate::keydata::MReq)>,
-    rx: std::sync::mpsc::Receiver<crate::keydata::MMsg>,
-    latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    req: u64,
-    result: Option<crate::keydata::MouseResult>,
-    last_q: Option<((i64, i64), Vec<i64>, u8)>,
-    last_send: std::time::Instant,
+    tx: Sender<MReq>,
+    rx: Receiver<MMsg>,
+    heat: Option<HeatResult>,
+    stats: Option<StatsResult>,
+    last_hq: Option<((i64, i64), Vec<i64>, u8)>,
+    last_sq: Option<((i64, i64), Vec<i64>, u8, Vec<i64>)>,
+    last_send: Instant,
+    last_full: Instant,
+    /// types de clic pris en compte (bits : 1 gauche, 2 droit, 4 milieu)
     btn: u8,
-    sqrt: bool,
+    filter_open: bool,
+    scale: usize,
+    sel: HashSet<i64>,
+    press: Option<Press>,
 }
 
 impl Mouse {
     pub fn new(ctx: egui::Context, path: std::path::PathBuf) -> Self {
-        let latest = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (tx, rx) = crate::keydata::spawn_mouse(path, ctx, latest.clone());
+        let (tx, rx) = keydata::spawn_mouse(path, ctx);
         Self {
-            tx, rx, latest, req: 0, result: None, last_q: None,
-            last_send: std::time::Instant::now() - std::time::Duration::from_secs(10),
-            btn: 0, sqrt: true,
+            tx, rx, heat: None, stats: None, last_hq: None, last_sq: None,
+            last_send: Instant::now() - Duration::from_secs(10), last_full: Instant::now(),
+            btn: 7, filter_open: false, scale: 2, sel: HashSet::new(), press: None,
         }
     }
 
     fn poll(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
-            let crate::keydata::MMsg::Cells(r) = m;
-            self.result = Some(r);
+            match m { MMsg::Heat(h) => self.heat = Some(h), MMsg::Stats(s) => self.stats = Some(s) }
         }
-    }
-
-    fn send(&mut self, r: crate::keydata::MReq) {
-        self.req += 1;
-        self.latest.store(self.req, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.tx.send((self.req, r));
     }
 
     pub fn ui(&mut self, ui: &mut Ui, r: Rect, env: &MouseEnv) {
         let ctx = ui.ctx().clone();
         self.poll();
-        ui.painter().rect_filled(r, 0.0, BG0);
-
-        let side_w = 270.0;
-        let side = Rect::from_min_max(pos2(r.max.x - side_w, r.min.y), r.max);
-        let main = Rect::from_min_max(r.min, pos2(side.min.x - 12.0, r.max.y));
-
-        // barre d'outils
-        let (mut x, y) = (main.min.x, main.min.y);
-        for (label, b) in [("Tous les clics", 0u8), ("Gauche", 1), ("Droit", 2), ("Milieu", 3)] {
-            if pill(ui, &mut x, y, label, self.btn == b, label) { self.btn = b; }
+        if self.last_full.elapsed() > Duration::from_secs(60) {
+            self.last_hq = None;
+            self.last_sq = None;
+            self.last_full = Instant::now();
         }
-        x += 10.0;
-        if pill(ui, &mut x, y, "Linéaire", !self.sqrt, "lin") { self.sqrt = false; }
-        if pill(ui, &mut x, y, "Racine (détails)", self.sqrt, "sqrt") { self.sqrt = true; }
 
-        // requête (période, logiciels masqués, bouton)
+        // période = sélection de la frise ∩ frise visible (comme l'onglet clavier)
         let (from, to) = if env.empty { (0, 1) } else {
             let f = env.period.0.max(env.data_range.0);
             let mut t = env.period.1.min(env.data_range.1 + 60);
@@ -85,166 +78,302 @@ impl Mouse {
         };
         let mut hid: Vec<i64> = env.hidden.iter().copied().collect();
         hid.sort();
-        let q = ((from, to), hid.clone(), self.btn);
-        let changed = self.last_q.as_ref() != Some(&q);
-        let ready = self.last_send.elapsed() >= std::time::Duration::from_millis(120);
-        if changed && ready {
-            self.send(crate::keydata::MReq::Cells { from, to, hidden: hid, btn: self.btn });
-            self.last_q = Some(q);
-            self.last_send = std::time::Instant::now();
-        } else if changed { ctx.request_repaint_after(std::time::Duration::from_millis(130)); }
+        let ready = self.last_send.elapsed() >= Duration::from_millis(120);
+        let hq = ((from, to), hid.clone(), self.btn);
+        let hchanged = self.last_hq.as_ref() != Some(&hq);
+        if hchanged && ready {
+            let _ = self.tx.send(MReq::Heat { from, to, hidden: hid.clone(), btn: self.btn });
+            self.last_hq = Some(hq);
+            self.last_send = Instant::now();
+        } else if hchanged { ctx.request_repaint_after(Duration::from_millis(130)); }
 
-        let Some(res) = &self.result else {
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
+        // géométrie (mêmes proportions que l'onglet clavier)
+        let panel_w = (r.width() * 0.34).clamp(300.0, 520.0);
+        let main = Rect::from_min_max(r.min, pos2(r.max.x - panel_w - 10.0, r.max.y));
+        let panel = Rect::from_min_max(pos2(r.max.x - panel_w, r.min.y), r.max);
+        let aside = Rect::from_min_max(pos2(main.min.x, main.min.y + 38.0), main.max);
+        let fb = Rect::from_min_size(pos2(main.max.x - H - 8.0, main.min.y + 8.0), vec2(H, H));
+        let (lx, ly, lw) = (main.min.x + 8.0, main.min.y + 8.0, 180.0_f32);
+        let scb = Rect::from_min_size(pos2(lx + lw + 12.0, ly), vec2(120.0, H));
+
+        ui.painter().rect_filled(main, 0.0, BG0);
+
+        let Some((cols, rows, screen, dense)) = self.heat.as_ref().map(|h| {
+            let (cols, rows) = (h.grid.0.max(1) as usize, h.grid.1.max(1) as usize);
+            let mut dense = vec![0i64; cols * rows];
+            for c in &h.cells { if c.cell >= 0 && (c.cell as usize) < dense.len() { dense[c.cell as usize] = c.n; } }
+            (cols, rows, h.screen, dense)
+        }) else {
+            ui.painter().text(main.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
             return;
         };
 
-        // heatmap
-        let (cols, rows) = (res.grid.0.max(1) as usize, res.grid.1.max(1) as usize);
-        let (vw, vh) = res.screen.unwrap_or((1920, 1080));
+        // carte : proportions de l'écran, bords alignés sur des pixels entiers (pas de coutures entre cases)
+        let (vw, vh) = screen.unwrap_or((1920, 1080));
         let aspect = vw as f32 / vh.max(1) as f32;
-        let map_r = Rect::from_min_max(pos2(main.min.x, y + 32.0), pos2(main.max.x, main.max.y - 24.0));
-        let avail = map_r.shrink(2.0);
+        let avail = Rect::from_min_max(pos2(aside.min.x + 12.0, aside.min.y + 4.0), pos2(aside.max.x - 12.0, aside.max.y - 12.0));
         let (w, h) = if avail.width() / avail.height().max(1.0) > aspect {
             (avail.height() * aspect, avail.height())
         } else {
             (avail.width(), avail.width() / aspect)
         };
-        let area = Rect::from_center_size(map_r.center(), vec2(w.max(1.0), h.max(1.0)));
-        let (cw, ch) = (area.width() / cols as f32, area.height() / rows as f32);
-
-        let mut dense = vec![0i64; cols * rows];
-        for c in &res.cells { if c.cell >= 0 && (c.cell as usize) < dense.len() { dense[c.cell as usize] = c.n; } }
-        let located: i64 = dense.iter().sum();
-        let max = dense.iter().copied().max().unwrap_or(1).max(1) as f32;
-        let scale = |n: i64| -> f32 {
-            let t = (n as f32 / max).clamp(0.0, 1.0);
-            if self.sqrt { t.sqrt() } else { t }
+        let area = Rect::from_min_size(
+            pos2((avail.center().x - w / 2.0).round(), (avail.center().y - h / 2.0).round()),
+            vec2(w.round().max(1.0), h.round().max(1.0)),
+        );
+        let xs: Vec<f32> = (0..=cols).map(|c| (area.min.x + area.width() * c as f32 / cols as f32).round()).collect();
+        let ys: Vec<f32> = (0..=rows).map(|c| (area.min.y + area.height() * c as f32 / rows as f32).round()).collect();
+        let cell_rect = |col: usize, row: usize| Rect::from_min_max(pos2(xs[col], ys[row]), pos2(xs[col + 1], ys[row + 1]));
+        let cell_at = |pp: egui::Pos2| -> (usize, usize) {
+            let col = xs.partition_point(|x| *x <= pp.x).saturating_sub(1).min(cols - 1);
+            let row = ys.partition_point(|y| *y <= pp.y).saturating_sub(1).min(rows - 1);
+            (col, row)
         };
 
-        let p = ui.painter_at(area);
+        // interactions
+        let ptr = ctx.input(|i| i.pointer.hover_pos());
+        let (pressed, down, ctrl, esc, sec) = ctx.input(|i| (
+            i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.ctrl || i.modifiers.command,
+            i.key_pressed(egui::Key::Escape), i.pointer.button_pressed(egui::PointerButton::Secondary),
+        ));
+        let on_btn = ptr.map_or(false, |pp| fb.contains(pp) || scb.contains(pp));
+        let over_map = ui.rect_contains_pointer(area) && !on_btn;
+        let in_aside = ui.rect_contains_pointer(aside) && !on_btn;
+        if esc || (sec && in_aside) { self.sel.clear(); self.press = None; }
+        if pressed && over_map {
+            if let Some(pp) = ptr {
+                self.press = Some(Press {
+                    anchor: cell_at(pp), base: if ctrl { self.sel.clone() } else { HashSet::new() }, moved: false, ctrl,
+                });
+            }
+        } else if pressed && in_aside { self.sel.clear(); }
+        if let Some(pr) = self.press.as_mut() {
+            if down {
+                if let Some(pp) = ptr {
+                    let cur = cell_at(pp);
+                    if cur != pr.anchor { pr.moved = true; }
+                    if pr.moved {
+                        let mut s = pr.base.clone();
+                        s.extend(rect_cells(pr.anchor, cur, cols));
+                        self.sel = s;
+                    }
+                }
+            } else {
+                if !pr.moved {
+                    let one = (pr.anchor.1 * cols + pr.anchor.0) as i64;
+                    if pr.ctrl {
+                        let mut s = pr.base.clone();
+                        if !s.remove(&one) { s.insert(one); }
+                        self.sel = s;
+                    } else if self.sel.len() == 1 && self.sel.contains(&one) { self.sel.clear(); }
+                    else { self.sel = HashSet::from([one]); }
+                }
+                self.press = None;
+            }
+        }
+        if self.press.as_ref().map_or(false, |p| p.moved) { ctx.set_cursor_icon(CursorIcon::Crosshair); }
+
+        let hover = if over_map { ptr.map(|pp| cell_at(pp)) } else { None };
+
+        // cases dont on affiche les stats : sélection, sinon case survolée, sinon tout
+        let mut shown: Vec<i64> = if !self.sel.is_empty() { self.sel.iter().copied().collect() }
+            else if let Some((c, rw)) = hover { vec![(rw * cols + c) as i64] }
+            else { vec![] };
+        shown.sort();
+        let sq = ((from, to), hid.clone(), self.btn, shown.clone());
+        let schanged = self.last_sq.as_ref() != Some(&sq);
+        let new_shown = self.last_sq.as_ref().map_or(true, |d| d.3 != shown);
+        if schanged && (ready || new_shown) {
+            let _ = self.tx.send(MReq::Stats { from, to, hidden: hid.clone(), btn: self.btn, cells: shown.clone() });
+            self.last_sq = Some(sq);
+        } else if schanged { ctx.request_repaint_after(Duration::from_millis(130)); }
+
+        // heatmap
+        let max = dense.iter().copied().max().unwrap_or(0);
+        let mut sorted: Vec<i64> = dense.iter().copied().filter(|n| *n > 0).collect();
+        sorted.sort();
+        let p = ui.painter_at(main);
         p.rect_filled(area, 0.0, BG1);
         for (i, &n) in dense.iter().enumerate() {
             if n == 0 { continue; }
-            let (col, row) = (i % cols, i / cols);
-            let rc = Rect::from_min_size(area.min + vec2(col as f32 * cw, row as f32 * ch), vec2(cw, ch));
-            p.rect_filled(rc, 0.0, heat(scale(n)));
-        }
-        let (gx, gy) = ((cols / 8).max(1), (rows / 6).max(1));
-        for c in (0..cols).step_by(gx) {
-            let xx = area.min.x + c as f32 * cw;
-            p.line_segment([pos2(xx, area.min.y), pos2(xx, area.max.y)], st(BG2));
-        }
-        for rr in (0..rows).step_by(gy) {
-            let yy = area.min.y + rr as f32 * ch;
-            p.line_segment([pos2(area.min.x, yy), pos2(area.max.x, yy)], st(BG2));
+            p.rect_filled(cell_rect(i % cols, i / cols), 0.0, heat(norm(self.scale, n, max, &sorted)));
         }
         p.rect_stroke(area, 0.0, st(BG3));
 
-        // survol : case + nombre de clics + part du total localisé
-        let ptr = ctx.input(|i| i.pointer.hover_pos());
-        if let Some(pp) = ptr.filter(|pp| area.contains(*pp)) {
-            let col = (((pp.x - area.min.x) / cw) as usize).min(cols - 1);
-            let row = (((pp.y - area.min.y) / ch) as usize).min(rows - 1);
-            let n = dense[row * cols + col];
-            let rc = Rect::from_min_size(area.min + vec2(col as f32 * cw, row as f32 * ch), vec2(cw, ch));
-            p.rect_stroke(rc.expand(1.0), 0.0, st(Color32::WHITE));
-            let share = if located > 0 { n as f64 * 100.0 / located as f64 } else { 0.0 };
-            let txt = format!("case {col},{row} · {} clics · {:.2} %", fmt_int(n), share);
-            ui.painter().text(pos2(main.max.x, y + 12.0), Align2::RIGHT_CENTER, txt, FontId::proportional(12.0), TEXT);
+        // sélection : surlignage bleu translucide + un seul contour autour de la zone (pas autour de chaque case)
+        if !self.sel.is_empty() {
+            let fill = Color32::from_rgba_unmultiplied(0, 204, 255, 60);
+            for row in 0..rows {
+                let mut c = 0;
+                while c < cols {
+                    if self.sel.contains(&((row * cols + c) as i64)) {
+                        let start = c;
+                        while c < cols && self.sel.contains(&((row * cols + c) as i64)) { c += 1; }
+                        p.rect_filled(Rect::from_min_max(pos2(xs[start], ys[row]), pos2(xs[c], ys[row + 1])), 0.0, fill);
+                    } else { c += 1; }
+                }
+            }
+            let stroke = Stroke::new(2.0_f32, ACCENT_HI);
+            let has = |c: i64, rw: i64| -> bool {
+                c >= 0 && rw >= 0 && (c as usize) < cols && (rw as usize) < rows && self.sel.contains(&(rw * (cols as i64) + c))
+            };
+            for &cell in &self.sel {
+                let (c, rw) = ((cell as usize % cols) as i64, (cell as usize / cols) as i64);
+                let rc = cell_rect(c as usize, rw as usize);
+                if !has(c, rw - 1) { p.line_segment([rc.left_top(), rc.right_top()], stroke); }
+                if !has(c, rw + 1) { p.line_segment([rc.left_bottom(), rc.right_bottom()], stroke); }
+                if !has(c - 1, rw) { p.line_segment([rc.left_top(), rc.left_bottom()], stroke); }
+                if !has(c + 1, rw) { p.line_segment([rc.right_top(), rc.right_bottom()], stroke); }
+            }
         }
-        if located == 0 {
-            ui.painter().text(area.center(), Align2::CENTER_CENTER, "Aucun clic sur cette période", FontId::proportional(14.0), TEXT_DIM);
+        // case survolée
+        if let Some((c, rw)) = hover {
+            p.rect_stroke(cell_rect(c, rw), 0.0, Stroke::new(1.5_f32, Color32::WHITE));
         }
 
-        // légende : dégradé de 0 à max
-        let ly = main.max.y - 12.0;
-        let lw = 140.0_f32.min(main.width() * 0.4);
-        for i in 0..40 {
-            let a = main.min.x + 24.0 + lw * i as f32 / 40.0;
-            ui.painter().rect_filled(Rect::from_min_size(pos2(a, ly - 4.0), vec2(lw / 40.0 + 0.5, 8.0)), 0.0, heat(i as f32 / 39.0));
+        // légende (dégradé) en haut à gauche, menu d'échelle juste à sa droite (comme le clavier)
+        for i in 0..60 {
+            let x = lx + lw * i as f32 / 60.0;
+            p.rect_filled(Rect::from_min_size(pos2(x, ly), vec2(lw / 60.0 + 0.6, 10.0)), 0.0, heat(i as f32 / 59.0));
         }
-        ui.painter().text(pos2(main.min.x, ly), Align2::LEFT_CENTER, "0", FontId::proportional(11.0), TEXT_DIM);
-        ui.painter().text(pos2(main.min.x + 24.0 + lw + 6.0, ly), Align2::LEFT_CENTER, format!("{} clics par case", fmt_int(max as i64)), FontId::proportional(11.0), TEXT_DIM);
+        let lf = FontId::proportional(10.0);
+        p.text(pos2(lx, ly + 13.0), Align2::LEFT_TOP, "0", lf.clone(), TEXT_DIM);
+        p.text(pos2(lx + lw / 2.0, ly + 13.0), Align2::CENTER_TOP, fmt_compact(unnorm(self.scale, 0.5, max, &sorted)), lf.clone(), TEXT_DIM);
+        p.text(pos2(lx + lw, ly + 13.0), Align2::RIGHT_TOP, fmt_compact(max), lf, TEXT_DIM);
+        combo(ui, Id::new("mouse_scale"), scb, &SCALES, &mut self.scale);
 
-        side_panel(ui.painter(), side, res, env, located);
+        // filtre de type de clic : icône filtre + menu déroulant de cases à cocher
+        if icon_toggle(ui, Id::new("mouse_filter"), fb, Icon::Filter, "Types de clic", self.filter_open) {
+            self.filter_open = !self.filter_open;
+        }
+        if self.filter_open {
+            let mut mask = self.btn;
+            let (_, prect) = popup(&ctx, Id::new("mouse_filter_pop"), Align2::RIGHT_TOP, pos2(fb.max.x, fb.max.y + 2.0), |ui| {
+                for (i, label) in CLICK_TYPES.iter().enumerate() {
+                    let bit = 1u8 << i;
+                    let mut on = mask & bit != 0;
+                    if check_row(ui, 130.0, label, &mut on) { if on { mask |= bit; } else { mask &= !bit; } }
+                }
+            });
+            self.btn = mask;
+            if clicked_outside(&ctx, &[prect, fb]) { self.filter_open = false; }
+        }
+
+        // info-bulle (même construction que celle de la frise : le texte est dans un `horizontal`, sinon il se coupe caractère par caractère)
+        if let (Some(pp), Some((c, rw))) = (ptr, hover) {
+            let n = dense[rw * cols + c];
+            if n > 0 {
+                egui::Area::new(Id::new("mouse_tip")).order(egui::Order::Tooltip).interactable(false)
+                    .fixed_pos(pp + vec2(14.0, 16.0)).show(&ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(24, 26, 30, 195))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(90, 95, 105, 140)))
+                            .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(fmt_int(n)).size(12.0).color(Color32::from_rgba_unmultiplied(232, 235, 238, 235)));
+                                });
+                            });
+                    });
+            }
+        }
+
+        // panneau de stats (sans titre : le contenu change selon la sélection / la case survolée)
+        panel_ui(&ui.painter_at(panel), panel, self.stats.as_ref(), env, shown.is_empty());
     }
 }
 
-fn side_panel(p: &Painter, side: Rect, res: &crate::keydata::MouseResult, env: &MouseEnv, located: i64) {
-    p.rect_filled(side, 0.0, BG1);
-    p.rect_stroke(side, 0.0, st(BG3));
-    let (x0, x1) = (side.min.x + 14.0, side.max.x - 14.0);
-    let bottom = side.max.y - 10.0;
-    let mut y = side.min.y + 12.0;
+fn rect_cells(a: (usize, usize), b: (usize, usize), cols: usize) -> HashSet<i64> {
+    let (c0, c1) = (a.0.min(b.0), a.0.max(b.0));
+    let (r0, r1) = (a.1.min(b.1), a.1.max(b.1));
+    let mut s = HashSet::new();
+    for r in r0..=r1 { for c in c0..=c1 { s.insert((r * cols + c) as i64); } }
+    s
+}
 
-    p.text(pos2(x0, y), Align2::LEFT_TOP, "CLICS", FontId::proportional(11.0), TEXT_DIM);
-    y += 16.0;
-    p.text(pos2(x0, y), Align2::LEFT_TOP, fmt_int(res.total), FontId::proportional(30.0), TEXT);
+// ---------- panneau de stats ----------
+fn head(p: &egui::Painter, x0: f32, y: &mut f32, title: &str) {
+    *y += 8.0;
+    p.text(pos2(x0, *y), Align2::LEFT_TOP, title, FontId::proportional(11.0), TEXT_DIM);
+    *y += 16.0;
+}
+
+fn bar_row(p: &egui::Painter, x0: f32, x1: f32, y: &mut f32, label: &str, value: String, frac: f32, fill: Color32) {
+    let r = Rect::from_min_max(pos2(x0, *y), pos2(x1, *y + RH));
+    p.rect_filled(r, 0.0, BG2);
+    if frac > 0.0 { p.rect_filled(Rect::from_min_max(r.min, pos2(r.min.x + r.width() * frac.clamp(0.0, 1.0), r.max.y)), 0.0, fill); }
+    p.text(pos2(x0 + 6.0, *y + RH / 2.0), Align2::LEFT_CENTER, label, FontId::proportional(12.0), TEXT);
+    p.text(pos2(x1 - 6.0, *y + RH / 2.0), Align2::RIGHT_CENTER, value, FontId::proportional(12.0), TEXT);
+    *y += RH + 1.0;
+}
+
+fn kv_row(p: &egui::Painter, x0: f32, x1: f32, y: &mut f32, label: &str, value: String) {
+    let r = Rect::from_min_max(pos2(x0, *y), pos2(x1, *y + RH));
+    p.rect_filled(r, 0.0, BG2);
+    p.text(pos2(x0 + 6.0, *y + RH / 2.0), Align2::LEFT_CENTER, label, FontId::proportional(12.0), TEXT_DIM);
+    p.text(pos2(x1 - 6.0, *y + RH / 2.0), Align2::RIGHT_CENTER, value, FontId::proportional(12.0), TEXT);
+    *y += RH + 1.0;
+}
+
+fn panel_ui(p: &egui::Painter, rect: Rect, stats: Option<&StatsResult>, env: &MouseEnv, show_press: bool) {
+    let (x0, x1) = (rect.min.x + 10.0, rect.max.x - 10.0);
+    let bottom = rect.max.y - 8.0;
+    let mut y = rect.min.y + 8.0;
+    let Some(s) = stats else {
+        p.text(pos2(x0, y), Align2::LEFT_TOP, "chargement…", FontId::proportional(12.0), TEXT_DIM);
+        return;
+    };
+    p.text(pos2(x0, y), Align2::LEFT_TOP, fmt_int(s.total), FontId::proportional(28.0), ACCENT);
     y += 38.0;
-    let per_day = if res.span >= 86400 { format!(" · {} / jour", fmt_int(res.total * 86400 / res.span.max(1))) } else { String::new() };
-    p.text(pos2(x0, y), Align2::LEFT_TOP, format!("sur {}{}", fmt_span(res.span), per_day), FontId::proportional(12.0), TEXT_DIM);
-    y += 18.0;
-    let pct = if res.total > 0 { located * 100 / res.total } else { 0 };
-    p.text(pos2(x0, y), Align2::LEFT_TOP, format!("{} localisés sur la grille ({} %)", fmt_int(located), pct), FontId::proportional(12.0), TEXT_DIM);
-    y += 28.0;
+    let per_day = if s.span >= 86400 { format!(" · {} / j", fmt_int(s.total * 86400 / s.span.max(1))) } else { String::new() };
+    p.text(pos2(x0, y), Align2::LEFT_TOP, format!("{}{}", fmt_span(s.span), per_day), FontId::proportional(11.0), TEXT_DIM);
+    y += 20.0;
 
-    let get = |k: &str| res.buttons.iter().find(|(b, _)| b == k).map(|(_, n)| *n).unwrap_or(0);
-    let clicks: Vec<(&str, i64)> = [("Gauche", "L"), ("Droit", "R"), ("Clic molette", "M"), ("Précédent", "X1"), ("Suivant", "X2")]
+    let teal = mix(BG2, ACCENT, 0.4);
+    if !s.apps.is_empty() && y < bottom - 40.0 {
+        head(p, x0, &mut y, "Logiciels");
+        let max = s.apps.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+        for (id, n) in &s.apps {
+            if y > bottom - RH { break; }
+            let name = env.apps.get(id).map(|a| a.name.clone()).unwrap_or_else(|| format!("#{id}"));
+            let color = env.colors.get(id).copied().unwrap_or(ACCENT);
+            bar_row(p, x0, x1, &mut y, &name, fmt_int(*n), *n as f32 / max as f32, mix(BG2, color, 0.55));
+        }
+    }
+    let get = |k: &str| s.buttons.iter().find(|(b, _)| b == k).map(|(_, n)| *n).unwrap_or(0);
+    let clicks: Vec<(&str, i64)> = [("Gauche", "L"), ("Droit", "R"), ("Molette", "M"), ("Préc.", "X1"), ("Suiv.", "X2"), ("Ancien", "A")]
         .iter().map(|(l, k)| (*l, get(k))).filter(|(_, n)| *n > 0).collect();
     let wheel: Vec<(&str, i64)> = [("Haut", "WU"), ("Bas", "WD"), ("Gauche", "WL"), ("Droite", "WR")]
         .iter().map(|(l, k)| (*l, get(k))).filter(|(_, n)| *n > 0).collect();
-
-    for (title, rows, base) in [("BOUTONS", &clicks, res.total), ("MOLETTE (crans)", &wheel, wheel.iter().map(|(_, n)| *n).sum::<i64>())] {
-        if rows.is_empty() || y > bottom - 40.0 { continue; }
-        p.text(pos2(x0, y), Align2::LEFT_TOP, title, FontId::proportional(11.0), TEXT_DIM);
-        y += 18.0;
-        let max = rows.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
-        for (i, (label, n)) in rows.iter().enumerate() {
-            if y > bottom - 30.0 { break; }
-            bar_row(p, x0, x1, y, label, *n, max, base, PALETTE[i % PALETTE.len()]);
-            y += 30.0;
-        }
-        y += 10.0;
-    }
-
-    if !res.apps.is_empty() && y < bottom - 40.0 {
-        p.text(pos2(x0, y), Align2::LEFT_TOP, "LOGICIELS", FontId::proportional(11.0), TEXT_DIM);
-        y += 18.0;
-        let max = res.apps.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
-        for (id, n) in &res.apps {
-            if y > bottom - 30.0 { break; }
-            let name = env.apps.get(id).map(|a| a.name.clone()).unwrap_or_else(|| format!("#{id}"));
-            let color = env.colors.get(id).copied().unwrap_or(ACCENT);
-            bar_row(p, x0, x1, y, &name, *n, max, res.total, color);
-            y += 30.0;
+    // boutons : pas de titre (les lignes parlent d'elles-mêmes)
+    if !clicks.is_empty() && y < bottom - RH {
+        y += 8.0;
+        let max = clicks.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+        for (label, n) in clicks.iter() {
+            if y > bottom - RH { break; }
+            bar_row(p, x0, x1, &mut y, label, fmt_int(*n), *n as f32 / max as f32, teal);
         }
     }
+    if !wheel.is_empty() && y < bottom - 40.0 {
+        head(p, x0, &mut y, "Molette");
+        let max = wheel.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+        for (label, n) in wheel.iter() {
+            if y > bottom - RH { break; }
+            bar_row(p, x0, x1, &mut y, label, fmt_int(*n), *n as f32 / max as f32, teal);
+        }
+    }
+    if show_press {
+        if let Some((avg, total, est)) = s.press {
+            if y < bottom - 3.0 * RH {
+                head(p, x0, &mut y, "Durées d'appui");
+                kv_row(p, x0, x1, &mut y, "Moyenne", fmt_ms(avg));
+                kv_row(p, x0, x1, &mut y, "Total", format!("{}{}", fmt_ms(total), if est { " (estimé)" } else { "" }));
+            }
+        }
+    }
 }
 
-fn bar_row(p: &Painter, x0: f32, x1: f32, y: f32, label: &str, n: i64, max: i64, base: i64, color: Color32) {
-    let share = if base > 0 { n as f64 * 100.0 / base as f64 } else { 0.0 };
-    p.text(pos2(x0, y), Align2::LEFT_TOP, label, FontId::proportional(12.0), TEXT);
-    p.text(pos2(x1, y), Align2::RIGHT_TOP, format!("{} · {:.0} %", fmt_int(n), share), FontId::proportional(12.0), TEXT_DIM);
-    let track = Rect::from_min_size(pos2(x0, y + 18.0), vec2(x1 - x0, 5.0));
-    p.rect_filled(track, 2.0, BG2);
-    let w = (track.width() * n as f32 / max.max(1) as f32).max(2.0);
-    p.rect_filled(Rect::from_min_size(track.min, vec2(w, 5.0)), 2.0, color);
-}
-
-fn pill(ui: &mut Ui, x: &mut f32, y: f32, label: &str, active: bool, id: &str) -> bool {
-    let w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(12.0), TEXT).size().x) + 18.0;
-    let rc = Rect::from_min_size(pos2(*x, y), vec2(w, 24.0));
-    let resp = ui.interact(rc, Id::new(("mouse_pill", id)), Sense::click());
-    let fill = if active { mix(BG2, ACCENT, 0.35) } else if resp.hovered() { BG3 } else { BG2 };
-    ui.painter().rect_filled(rc, 4.0, fill);
-    ui.painter().rect_stroke(rc, 4.0, st(if active { ACCENT } else { BG3 }));
-    ui.painter().text(rc.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), if active { TEXT } else { TEXT_DIM });
-    if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-    *x += w + 6.0;
-    resp.clicked()
-}
-
+// ---------- couleurs / échelles (mêmes que l'onglet clavier) ----------
 fn heat(t: f32) -> Color32 {
     let stops = [(0.0_f32, [40.0_f32, 44.0, 74.0]), (0.25, [44.0, 84.0, 160.0]), (0.5, [0.0, 170.0, 205.0]), (0.75, [250.0, 205.0, 70.0]), (1.0, [245.0, 90.0, 60.0])];
     let t = t.clamp(0.0, 1.0);
@@ -259,11 +388,44 @@ fn heat(t: f32) -> Color32 {
     Color32::from_rgb(245, 90, 60)
 }
 
+fn norm(scale: usize, v: i64, max: i64, sorted: &[i64]) -> f32 {
+    if v <= 0 || max <= 0 { return 0.0; }
+    match scale {
+        0 => v as f32 / max as f32,
+        1 => (v as f32).ln_1p() / (max as f32).ln_1p(),
+        2 => (v as f32 / max as f32).sqrt(),
+        _ => { let i = sorted.partition_point(|x| *x < v); (i as f32 / (sorted.len().max(2) - 1) as f32).min(1.0) }
+    }
+}
+
+fn unnorm(scale: usize, t: f32, max: i64, sorted: &[i64]) -> i64 {
+    match scale {
+        0 => (t * max as f32) as i64,
+        1 => ((t * (max as f32).ln_1p()).exp() - 1.0) as i64,
+        2 => (t * t * max as f32) as i64,
+        _ => if sorted.is_empty() { 0 } else { sorted[((t * (sorted.len() - 1) as f32) as usize).min(sorted.len() - 1)] },
+    }
+}
+
 fn fmt_int(n: i64) -> String {
     let s = n.abs().to_string();
     let mut out = String::new();
     for (i, c) in s.chars().rev().enumerate() { if i > 0 && i % 3 == 0 { out.push(' '); } out.push(c); }
     format!("{}{}", if n < 0 { "-" } else { "" }, out.chars().rev().collect::<String>())
+}
+
+fn fmt_compact(n: i64) -> String {
+    if n < 1000 { n.to_string() }
+    else if n < 1_000_000 { let v = n as f64 / 1000.0; if v < 10.0 { format!("{:.1}k", v) } else { format!("{:.0}k", v) } }
+    else { format!("{:.1}M", n as f64 / 1.0e6) }
+}
+
+fn fmt_ms(ms: f64) -> String {
+    if ms < 1000.0 { format!("{:.0} ms", ms) }
+    else if ms < 60_000.0 { format!("{:.1} s", ms / 1000.0) }
+    else if ms < 3_600_000.0 { format!("{} min {:02} s", (ms / 60_000.0) as i64, (ms / 1000.0) as i64 % 60) }
+    else if ms < 86_400_000.0 { format!("{} h {:02} min", (ms / 3_600_000.0) as i64, (ms / 60_000.0) as i64 % 60) }
+    else { format!("{} j {} h", (ms / 86_400_000.0) as i64, (ms / 3_600_000.0) as i64 % 24) }
 }
 
 fn fmt_span(s: i64) -> String {
