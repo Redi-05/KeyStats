@@ -1,8 +1,8 @@
-; Installateur KeyStats (Inno Setup 6). Compilation : build-release.ps1 (ou iscc installer\keystats.iss)
+; Installateur KeyStats (Inno Setup 6 ou 7). Compilation : build-release.ps1 (ou iscc installer\keystats.iss)
 #ifndef CoreExe
   #define CoreExe "keystats-core.exe"
 #endif
-#define AppVer "0.2.0"
+#define AppVer "1.0.0"
 
 [Setup]
 AppId={{8D3C2E64-5B7A-4F0E-9C21-6A4F1B7E2D90}
@@ -48,9 +48,10 @@ Filename: "{app}\keystats-tray.exe"; Description: "Lancer KeyStats maintenant"; 
 procedure StopAll;
 var rc: Integer;
 begin
-  { arrêt en douceur d'abord (l'enregistreur écrit toutes les 60 s), forcé ensuite }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM keystats-ui.exe /IM {#CoreExe}', '', SW_HIDE, ewWaitUntilTerminated, rc);
-  Sleep(3000);
+  { 1) arrêt en douceur de l'enregistreur (il écrit ses dernières données avant de quitter) }
+  if FileExists(ExpandConstant('{app}\keystats-tray.exe')) then
+    Exec(ExpandConstant('{app}\keystats-tray.exe'), '--stop', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  { 2) on ferme le reste (icône, panneau) et on force ce qui traînerait encore }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM keystats-tray.exe /IM keystats-ui.exe /IM {#CoreExe}', '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 

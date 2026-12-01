@@ -19,13 +19,22 @@ if (-not $core) { throw "exécutable de l'enregistreur introuvable dans target\r
 Copy-Item "target\release\$core" $dist
 Write-Host "Enregistreur : $core"
 
-$iscc = Get-Command iscc -ErrorAction SilentlyContinue
+# Recherche d'Inno Setup (toutes versions : 6, 7…) : PATH, puis dossiers d'installation habituels.
+$iscc = $null
+$cmd = Get-Command iscc -ErrorAction SilentlyContinue
+if ($cmd) { $iscc = $cmd.Source }
 if (-not $iscc) {
-    $iscc = @("$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
-        Where-Object { Test-Path $_ } | Select-Object -First 1
-} else { $iscc = $iscc.Source }
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, "$env:LOCALAPPDATA\Programs") |
+        Where-Object { $_ -and (Test-Path $_) }
+    $iscc = $roots | ForEach-Object {
+            Get-ChildItem $_ -Directory -Filter "Inno Setup*" -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "ISCC.exe" }
+        } | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
 if ($iscc) {
+    Write-Host "Inno Setup : $iscc"
     & $iscc "/DCoreExe=$core" "installer\keystats.iss"
+    if ($LASTEXITCODE -ne 0) { throw "la compilation de l'installateur a échoué" }
     Write-Host "Installateur : dist\KeyStats-Setup-*.exe"
 } else {
     Write-Host "Inno Setup non trouvé : dist\ contient les exécutables (version portable)."
