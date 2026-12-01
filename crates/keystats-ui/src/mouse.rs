@@ -1,22 +1,20 @@
-//! Onglet Souris : heatmap des clics sur la grille 64x36 de l'écran virtuel.
-//! Les clics sont stockés par case (cellmin) : on additionne les compteurs par case sur la période,
-//! puis on dessine une heatmap proportionnelle à l'écran (meta.screen donne le rapport largeur/hauteur).
+//! Onglet Souris : heatmap des clics sur la grille de l'écran virtuel.
+//! Les clics sont stockés par case dans `click_b` (grille 128x72, buckets de 10 s).
+//! On additionne les compteurs par case sur la période, puis on dessine une heatmap
+//! proportionnelle à l'écran (meta.screen donne le rapport largeur/hauteur).
 use crate::data::AppMeta;
 use crate::theme::*;
-use crate::timectl::*;
-use crate::widgets::*;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Ui};
 use std::collections::HashMap;
-
-pub const COLS: usize = 64;
-pub const ROWS: usize = 36;
 
 pub struct MouseEnv<'a> {
     pub period: (i64, i64),
     pub empty: bool,
     pub data_range: (i64, i64),
     pub hidden: &'a std::collections::HashSet<i64>,
+    #[allow(dead_code)]
     pub apps: &'a HashMap<i64, AppMeta>,
+    #[allow(dead_code)]
     pub colors: &'a HashMap<i64, Color32>,
 }
 
@@ -38,7 +36,10 @@ impl Mouse {
     }
 
     fn poll(&mut self) {
-        while let Ok(m) = self.rx.try_recv() { if let crate::keydata::MMsg::Cells(r) = m { self.result = Some(r); } }
+        while let Ok(m) = self.rx.try_recv() {
+            let crate::keydata::MMsg::Cells(r) = m;
+            self.result = Some(r);
+        }
     }
 
     fn send(&mut self, r: crate::keydata::MReq) {
@@ -73,6 +74,7 @@ impl Mouse {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
             return;
         };
+        let (cols, rows) = (res.grid.0.max(1) as usize, res.grid.1.max(1) as usize);
         let (vw, vh) = res.screen.unwrap_or((1920, 1080));
         let aspect = vw as f32 / vh.max(1) as f32;
         let pad = 24.0;
@@ -83,16 +85,16 @@ impl Mouse {
             (avail.width(), avail.width() / aspect)
         };
         let area = Rect::from_center_size(r.center(), vec2(w, h));
-        let cw = area.width() / COLS as f32;
-        let ch = area.height() / ROWS as f32;
+        let cw = area.width() / cols as f32;
+        let ch = area.height() / rows as f32;
         let max = res.cells.iter().map(|c| c.n).max().unwrap_or(1).max(1) as f32;
         let p = ui.painter_at(area);
         let ptr = ctx.input(|i| i.pointer.hover_pos());
         let mut hover: Option<(usize, usize)> = None;
-        for row in 0..ROWS {
-            for col in 0..COLS {
-                let cell = row * COLS + col;
-                let n = res.cells.iter().find(|c| c.cell as usize == cell).map(|c| c.n).unwrap_or(0);
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell = (row * cols + col) as i64;
+                let n = res.cells.iter().find(|c| c.cell == cell).map(|c| c.n).unwrap_or(0);
                 let rc = Rect::from_min_size(area.min + vec2(col as f32 * cw, row as f32 * ch), vec2(cw, ch));
                 let t = (n as f32 / max).clamp(0.0, 1.0);
                 let col_c = if n == 0 { BG1 } else { heat(t) };
@@ -106,17 +108,17 @@ impl Mouse {
             }
         }
         p.rect_stroke(area, 0.0, st(BG3));
-        for c in (0..COLS).step_by(8) {
+        for c in (0..cols).step_by(8) {
             let x = area.min.x + c as f32 * cw;
             p.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], st(BG2));
         }
-        for rr in (0..ROWS).step_by(6) {
+        for rr in (0..rows).step_by(6) {
             let y = area.min.y + rr as f32 * ch;
             p.line_segment([pos2(area.min.x, y), pos2(area.max.x, y)], st(BG2));
         }
         if let Some((col, row)) = hover {
-            let cell = row * COLS + col;
-            let n = res.cells.iter().find(|c| c.cell as usize == cell).map(|c| c.n).unwrap_or(0);
+            let cell = (row * cols + col) as i64;
+            let n = res.cells.iter().find(|c| c.cell == cell).map(|c| c.n).unwrap_or(0);
             let txt = format!("case {col},{row} · {} clics", n);
             let gw = ui.fonts(|f| f.layout_no_wrap(txt.clone(), FontId::proportional(11.0), TEXT).size().x) + 12.0;
             let lr = Rect::from_min_size(pos2(area.min.x, area.max.y + 4.0), vec2(gw, 18.0));

@@ -176,6 +176,7 @@ pub enum MMsg {
 
 pub struct MouseResult {
     pub cells: Vec<CellCount>,
+    pub grid: (i64, i64),          // (colonnes, lignes) de meta.grid
     pub screen: Option<(i64, i64)>, // (vw, vh) de meta.screen
 }
 
@@ -189,44 +190,47 @@ pub fn spawn_mouse(
     ctx: eframe::egui::Context,
     latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> (std::sync::mpsc::Sender<(u64, MReq)>, std::sync::mpsc::Receiver<MMsg>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (req_tx, req_rx) = std::sync::mpsc::channel::<(u64, MReq)>();
-    std::thread::spawn(move || {
-        let conn = match rusqlite::Connection::open(&path) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let _ = conn.execute_batch("PRAGMA query_only=1;");
-        while let Ok((id, req)) = req_rx.recv() {
-            if latest.load(std::sync::atomic::Ordering::Relaxed) != id { continue; }
-            let MReq::Cells { from, to, hidden } = req;
-            // requête : somme des clics par case, hors logiciels cachés
-            let mut sql = String::from(
-                "SELECT cell, SUM(n) FROM cellmin WHERE t BETWEEN ?1 AND ?2 AND btn IN ('L','R','M','A')"
-            );
-            let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(from), Box::new(to)];
-            if !hidden.is_empty() {
-                sql.push_str(&format!(" AND app NOT IN ({})", vec!["?"; hidden.len()].join(",")));
-                for h in &hidden { params.push(Box::new(*h)); }
+    let (req_tx, req_rx) = channel::<(u64, MReq)>();
+    let (mtx, mrx) = channel::<MMsg>();
+    std::thread::Builder::new().name("db-mouse".into()).spawn(move || {
+        let conn = match keystats_db::open_readonly(&path) { Ok(c) => c, Err(_) => return };
+        // grille et écran par défaut, remplacés par meta si présents
+        let mut grid = (keystats_db::GRID_W, keystats_db::GRID_H);
+        let mut screen: Option<(i64, i64)> = None;
+        if let Ok((g, s)) = conn.query_row(
+            "SELECT (SELECT v FROM meta WHERE k='grid'), (SELECT v FROM meta WHERE k='screen')",
+            [], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        ) {
+            if let Some(g) = g {
+                let p: Vec<i64> = g.split('x').filter_map(|x| x.trim().parse().ok()).collect();
+                if p.len() == 2 { grid = (p[0], p[1]); }
             }
-            sql.push_str(" GROUP BY cell");
-            let mut cells = Vec::new();
-            let mut screen = None;
-            if let Ok(mut stmt) = conn.prepare(&sql) {
-                let _ = stmt.query_map(rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())), |r| {
-                    Ok(CellCount { cell: r.get(0)?, n: r.get(1)? })
-                }).map(|rows| {
-                    for row in rows.flatten() { cells.push(row); }
-                });
-            }
-            if let Ok(v) = conn.query_row("SELECT v FROM meta WHERE k='screen'", [], |r| r.get::<_, String>(0)) {
-                // format attendu : "vx,vy,vw,vh"
-                let p: Vec<i64> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            if let Some(s) = s {
+                // format "vx,vy,vw,vh" : on garde vw, vh
+                let p: Vec<i64> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if p.len() == 4 { screen = Some((p[2], p[3])); }
             }
-            let _ = tx.send(MMsg::Cells(MouseResult { cells, screen }));
+        }
+        while let Ok((id, r)) = req_rx.recv() {
+            if latest.load(Ordering::Relaxed) > id { continue; }
+            let MReq::Cells { from, to, hidden } = r;
+            // click_b : buckets de 10 s (t = epoch/10), res=1 = grille actuelle
+            let (t0, t1) = (from.div_euclid(10), to.div_euclid(10) + 1);
+            let sql = format!(
+                "SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res=1 AND btn IN ('L','R','M','A'){} GROUP BY cell",
+                flt(&hidden)
+            );
+            let mut cells = Vec::new();
+            if let Ok(mut st) = conn.prepare(&sql) {
+                if let Ok(rows) = st.query_map(params![t0, t1], |r| {
+                    Ok(CellCount { cell: r.get(0)?, n: r.get(1)? })
+                }) {
+                    for row in rows.flatten() { cells.push(row); }
+                }
+            }
+            let _ = mtx.send(MMsg::Cells(MouseResult { cells, grid, screen }));
             ctx.request_repaint();
         }
-    });
-    (req_tx, rx)
+    }).expect("thread");
+    (req_tx, mrx)
 }
