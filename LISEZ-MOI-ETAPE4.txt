@@ -1,0 +1,24 @@
+Modifs de Cargo à faire (je n'ai pas vu vos Cargo.toml, donc rien n'est écrasé) :
+
+1) Cargo.toml racine : si "members" n'est pas "crates/*", ajouter "crates/keystats-tray".
+   Ajouter aussi (build rapide en debug, release plus petit) :
+     [profile.dev]
+     opt-level = 1
+     [profile.dev.package."*"]
+     opt-level = 3
+     [profile.release]
+     lto = "thin"
+     codegen-units = 1
+     strip = "symbols"
+
+2) crates/keystats-ui/Cargo.toml : la feature "Win32_System_Threading" de la crate windows doit être activée
+   (déjà le cas pour CreateMutexW). Rien d'autre.
+   Icône de l'exécutable du panneau (facultatif) :
+     [build-dependencies]
+     winresource = "0.1"
+   et un build.rs :
+     fn main() { if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+         let mut r = winresource::WindowsResource::new(); r.set_icon("assets/icon.ico"); let _ = r.compile(); } }
+
+3) Le nom de l'exécutable de l'enregistreur est supposé être keystats-core.exe (sinon keystats-collector.exe ou keystats.exe).
+   Autre nom : le modifier dans crates/keystats-tray/src/main.rs (COLLECTOR_NAMES), build-release.ps1 et installer/keystats.iss.

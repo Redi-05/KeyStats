@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/keystats-tray", "crates/keystats-db", "crates/keystats-migrate", "crates/keystats-core", "crates/keystats-ui"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
