@@ -259,7 +259,7 @@ impl Mouse {
             if clicked_outside(&ctx, &[prect, fb]) { self.filter_open = false; }
         }
 
-        // info-bulle (même style que celle de la frise) : seulement le nombre de clics de la case survolée
+        // info-bulle (même construction que celle de la frise : le texte est dans un `horizontal`, sinon il se coupe caractère par caractère)
         if let (Some(pp), Some((c, rw))) = (ptr, hover) {
             let n = dense[rw * cols + c];
             if n > 0 {
@@ -270,17 +270,16 @@ impl Mouse {
                             .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(90, 95, 105, 140)))
                             .inner_margin(egui::Margin::symmetric(6.0, 3.0))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(fmt_int(n)).size(12.0).color(Color32::from_rgba_unmultiplied(232, 235, 238, 235)));
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(fmt_int(n)).size(12.0).color(Color32::from_rgba_unmultiplied(232, 235, 238, 235)));
+                                });
                             });
                     });
             }
         }
 
-        // panneau de stats
-        let (title, sub) = if !self.sel.is_empty() { ("Sélection".to_string(), format!("{} cases", self.sel.len())) }
-            else if let Some((c, rw)) = hover { ("Case".to_string(), format!("{} · {}", c, rw)) }
-            else { ("Statistiques globales".to_string(), String::new()) };
-        panel_ui(&ui.painter_at(panel), panel, &title, &sub, self.stats.as_ref(), env, shown.is_empty());
+        // panneau de stats (sans titre : le contenu change selon la sélection / la case survolée)
+        panel_ui(&ui.painter_at(panel), panel, self.stats.as_ref(), env, shown.is_empty());
     }
 }
 
@@ -316,13 +315,10 @@ fn kv_row(p: &egui::Painter, x0: f32, x1: f32, y: &mut f32, label: &str, value: 
     *y += RH + 1.0;
 }
 
-fn panel_ui(p: &egui::Painter, rect: Rect, title: &str, sub: &str, stats: Option<&StatsResult>, env: &MouseEnv, show_press: bool) {
+fn panel_ui(p: &egui::Painter, rect: Rect, stats: Option<&StatsResult>, env: &MouseEnv, show_press: bool) {
     let (x0, x1) = (rect.min.x + 10.0, rect.max.x - 10.0);
     let bottom = rect.max.y - 8.0;
-    let mut y = rect.min.y + 10.0;
-    let tr = p.text(pos2(x0, y), Align2::LEFT_TOP, title, FontId::proportional(19.0), TEXT);
-    if !sub.is_empty() { p.text(pos2(tr.max.x + 8.0, y + 8.0), Align2::LEFT_TOP, sub, FontId::proportional(10.0), TEXT_DIM); }
-    y += 30.0;
+    let mut y = rect.min.y + 8.0;
     let Some(s) = stats else {
         p.text(pos2(x0, y), Align2::LEFT_TOP, "chargement…", FontId::proportional(12.0), TEXT_DIM);
         return;
