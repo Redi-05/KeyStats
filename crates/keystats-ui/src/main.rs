@@ -9,7 +9,7 @@ mod theme;
 mod timectl;
 mod ui_extra;
 mod widgets;
-mod mouse
+mod mouse;
 
 use eframe::egui;
 use windows::core::HSTRING;
