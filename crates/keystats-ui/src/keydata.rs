@@ -2,7 +2,7 @@
 use eframe::egui;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -170,28 +170,42 @@ fn detail(c: &Connection, sel: DetailSel, from: i64, to: i64, hidden: &[i64]) ->
 pub type MouseBtn = u8;
 
 pub enum MReq {
-    /// `cells` : cases de la grille actuelle sélectionnées (vide = toute la grille).
-    Cells { from: i64, to: i64, hidden: Vec<i64>, btn: MouseBtn, cells: Vec<i64> },
+    Heat { from: i64, to: i64, hidden: Vec<i64>, btn: MouseBtn },
+    /// `cells` : cases de la grille actuelle dont on veut les stats (vide = tout).
+    Stats { from: i64, to: i64, hidden: Vec<i64>, btn: MouseBtn, cells: Vec<i64> },
 }
 
 pub enum MMsg {
-    Cells(MouseResult),
-}
-
-pub struct MouseResult {
-    pub cells: Vec<CellCount>,
-    pub grid: (i64, i64),           // (colonnes, lignes) de meta.grid
-    pub screen: Option<(i64, i64)>, // (vw, vh) de meta.screen
-    pub total: i64,                 // clics (L, R, M, X1, X2) sur la période / la sélection
-    pub buttons: Vec<(String, i64)>, // boutons + molette
-    pub apps: Vec<(i64, i64)>,      // top logiciels (id, clics)
-    pub span: i64,                  // durée de la période, en secondes
-    pub avg_press_ms: Option<f64>,  // durée moyenne d'appui (None si sélection de cases)
+    Heat(HeatResult),
+    Stats(StatsResult),
 }
 
 pub struct CellCount {
     pub cell: i64,
     pub n: i64,
+    /// Case alimentée uniquement par d'anciennes données (grille 64x36, répartie sur la grille actuelle).
+    pub legacy: bool,
+}
+
+pub struct HeatResult {
+    pub cells: Vec<CellCount>,
+    pub grid: (i64, i64),           // (colonnes, lignes) de meta.grid
+    pub screen: Option<(i64, i64)>, // (vw, vh) de meta.screen
+}
+
+pub struct StatsResult {
+    pub total: i64,
+    pub buttons: Vec<(String, i64)>, // L, R, M, X1, X2, A + molette (WU, WD, WL, WR)
+    pub apps: Vec<(i64, i64)>,       // top logiciels (id, clics)
+    pub span: i64,                   // durée de la période, en secondes
+    pub press: Option<(f64, f64, bool)>, // (moyenne ms, total ms, estimé) ; None pour une sélection de cases
+}
+
+fn btn_codes(btn: MouseBtn) -> &'static str {
+    match btn { 1 => "'L'", 2 => "'R'", 3 => "'M'", _ => "'L','R','M','A'" }
+}
+fn btn_name(btn: MouseBtn) -> Option<&'static str> {
+    match btn { 1 => Some("L"), 2 => Some("R"), 3 => Some("M"), _ => None }
 }
 
 fn pairs(c: &Connection, sql: &str, t0: i64, t1: i64) -> Vec<(String, i64)> {
@@ -204,59 +218,105 @@ fn pairs(c: &Connection, sql: &str, t0: i64, t1: i64) -> Vec<(String, i64)> {
     out
 }
 
-/// Cases de la grille actuelle : les clics de l'ancienne grille 64x36 (res=0, données d'avant la migration)
-/// sont répartis équitablement sur les cases de la grille actuelle qu'ils recouvrent.
-/// Si `sel` n'est pas vide, seules ces cases (et les anciennes cases qui les recouvrent) sont comptées.
-fn mouse_cells(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64], btn: MouseBtn, sel: &[i64]) -> Vec<CellCount> {
-    let (gw, gh) = (grid.0.max(1), grid.1.max(1));
-    let btn_in = match btn { 1 => "'L'", 2 => "'R'", 3 => "'M'", _ => "'L','R','M','A'" };
-    let f = flt(hidden);
-    let mut acc = vec![0i64; (gw * gh) as usize];
-    let cell_f = if sel.is_empty() { String::new() } else { format!(" AND cell IN ({})", list(sel)) };
-    let sql = format!("SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res=1 AND btn IN ({btn_in}){f}{cell_f} GROUP BY cell");
-    if let Ok(mut st) = c.prepare(&sql) {
-        if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
-            for (cell, n) in rows.flatten() { if cell >= 0 && (cell as usize) < acc.len() { acc[cell as usize] += n; } }
-        }
-    }
-    // anciennes cases (res=0) qui recouvrent la sélection
-    let old: Vec<i64> = if sel.is_empty() { vec![] } else {
-        let (sx, sy) = ((gw / 64).max(1), (gh / 36).max(1));
-        let mut set = std::collections::BTreeSet::new();
-        for &cell in sel {
-            let (col, row) = (cell % gw, cell / gw);
-            set.insert((row / sy) * 64 + col / sx);
-        }
-        set.into_iter().collect()
-    };
-    let old_f = if old.is_empty() { String::new() } else { format!(" AND cell IN ({})", list(&old)) };
+/// Répartit `n` clics d'une ancienne case (grille 64x36) sur les cases de la grille actuelle qu'elle recouvre.
+fn spread(gw: i64, gh: i64, cell: i64, n: i64, mut add: impl FnMut(usize, i64)) {
+    if cell < 0 { return; }
     let (sx, sy) = ((gw / 64).max(1), (gh / 36).max(1));
     let parts = sx * sy;
-    let sql0 = format!("SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res=0 AND btn IN ({btn_in}){f}{old_f} GROUP BY cell");
-    if let Ok(mut st) = c.prepare(&sql0) {
-        if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
-            for (cell, n) in rows.flatten() {
-                if cell < 0 { continue; }
-                let (ocol, orow) = (cell % 64, cell / 64);
-                for k in 0..parts {
-                    let (dx, dy) = (k % sx, k / sx);
-                    let (nc, nr) = (ocol * sx + dx, orow * sy + dy);
-                    if nc < gw && nr < gh {
-                        acc[(nr * gw + nc) as usize] += n / parts + if k < n % parts { 1 } else { 0 };
+    let (ocol, orow) = (cell % 64, cell / 64);
+    for k in 0..parts {
+        let (dx, dy) = (k % sx, k / sx);
+        let (nc, nr) = (ocol * sx + dx, orow * sy + dy);
+        if nc < gw && nr < gh { add((nr * gw + nc) as usize, n / parts + if k < n % parts { 1 } else { 0 }); }
+    }
+}
+
+fn heat_query(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64], btn: MouseBtn) -> Vec<CellCount> {
+    let (gw, gh) = (grid.0.max(1), grid.1.max(1));
+    let len = (gw * gh) as usize;
+    let (codes, f) = (btn_codes(btn), flt(hidden));
+    let (mut new, mut old) = (vec![0i64; len], vec![0i64; len]);
+    for (res, acc) in [(1, &mut new), (0, &mut old)] {
+        let sql = format!("SELECT cell, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND res={res} AND btn IN ({codes}){f} GROUP BY cell");
+        if let Ok(mut st) = c.prepare(&sql) {
+            if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+                for (cell, n) in rows.flatten() {
+                    if res == 1 {
+                        if cell >= 0 && (cell as usize) < len { acc[cell as usize] += n; }
+                    } else {
+                        spread(gw, gh, cell, n, |i, v| acc[i] += v);
                     }
                 }
             }
         }
     }
-    acc.into_iter().enumerate().filter(|(_, n)| *n > 0).map(|(i, n)| CellCount { cell: i as i64, n }).collect()
+    (0..len).filter_map(|i| {
+        let n = new[i] + old[i];
+        if n > 0 { Some(CellCount { cell: i as i64, n, legacy: new[i] == 0 }) } else { None }
+    }).collect()
 }
 
-pub fn spawn_mouse(
-    path: std::path::PathBuf,
-    ctx: eframe::egui::Context,
-    latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> (std::sync::mpsc::Sender<(u64, MReq)>, std::sync::mpsc::Receiver<MMsg>) {
-    let (req_tx, req_rx) = channel::<(u64, MReq)>();
+fn stats_query(c: &Connection, grid: (i64, i64), t0: i64, t1: i64, hidden: &[i64], btn: MouseBtn, cells: &[i64], span: i64) -> StatsResult {
+    let f = flt(hidden);
+    let (gw, gh) = (grid.0.max(1), grid.1.max(1));
+    let name = btn_name(btn);
+    if cells.is_empty() {
+        // global : table mouse_b (molette et durées d'appui comprises)
+        let mut buttons = pairs(c, &format!("SELECT btn, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2{f} GROUP BY btn"), t0, t1);
+        if let Some(nm) = name { buttons.retain(|(b, _)| b == nm); }
+        let total: i64 = buttons.iter().filter(|(b, _)| matches!(b.as_str(), "L" | "R" | "M" | "X1" | "X2" | "A")).map(|(_, n)| *n).sum();
+        let codes = match name { Some("L") => "'L'", Some("R") => "'R'", Some("M") => "'M'", _ => "'L','R','M','X1','X2','A'" };
+        let mut apps: Vec<(i64, i64)> = vec![];
+        let sql = format!("SELECT app, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ({codes}){f} GROUP BY app ORDER BY 2 DESC LIMIT 10");
+        if let Ok(mut st) = c.prepare(&sql) {
+            if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
+                for row in rows.flatten() { apps.push(row); }
+            }
+        }
+        let pcodes = match name { Some("L") => "'L'", Some("R") => "'R'", Some("M") => "'M'", _ => "'L','R','M','X1','X2'" };
+        let psql = format!("SELECT COALESCE(SUM(p_sum),0), COALESCE(SUM(p_n),0), COALESCE(SUM(CASE WHEN p_n=0 THEN n ELSE 0 END),0) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ({pcodes}){f}");
+        let press = c.query_row(&psql, params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+            .ok()
+            .and_then(|(s, n, legacy)| if n > 0 {
+                let avg = s as f64 / n as f64;
+                Some((avg, s as f64 + legacy as f64 * avg, legacy > 0))
+            } else { None });
+        StatsResult { total, buttons, apps, span, press }
+    } else {
+        // sélection de cases : table click_b (position des clics) ; pas de durée par case dans la base
+        let set: HashSet<i64> = cells.iter().copied().collect();
+        let sql = format!("SELECT btn, app, cell, res, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND btn IN ({}){f} GROUP BY btn, app, cell, res", btn_codes(btn));
+        let mut by_btn: HashMap<String, i64> = HashMap::new();
+        let mut by_app: HashMap<i64, i64> = HashMap::new();
+        if let Ok(mut st) = c.prepare(&sql) {
+            if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+            ))) {
+                for (b, app, cell, res, n) in rows.flatten() {
+                    let mut got = 0i64;
+                    if res == 1 {
+                        if set.contains(&cell) { got = n; }
+                    } else {
+                        spread(gw, gh, cell, n, |i, v| if set.contains(&(i as i64)) { got += v; });
+                    }
+                    if got > 0 {
+                        *by_btn.entry(b).or_default() += got;
+                        *by_app.entry(app).or_default() += got;
+                    }
+                }
+            }
+        }
+        let buttons: Vec<(String, i64)> = by_btn.into_iter().collect();
+        let total: i64 = buttons.iter().map(|(_, n)| *n).sum();
+        let mut apps: Vec<(i64, i64)> = by_app.into_iter().collect();
+        apps.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        apps.truncate(10);
+        StatsResult { total, buttons, apps, span, press: None }
+    }
+}
+
+pub fn spawn_mouse(path: PathBuf, ctx: egui::Context) -> (Sender<MReq>, Receiver<MMsg>) {
+    let (req_tx, req_rx) = channel::<MReq>();
     let (mtx, mrx) = channel::<MMsg>();
     std::thread::Builder::new().name("db-mouse".into()).spawn(move || {
         let conn = match keystats_db::open_readonly(&path) { Ok(c) => c, Err(_) => return };
@@ -276,51 +336,19 @@ pub fn spawn_mouse(
                 if p.len() == 4 { screen = Some((p[2], p[3])); }
             }
         }
-        while let Ok((mut id, mut r)) = req_rx.recv() {
-            while let Ok((i2, r2)) = req_rx.try_recv() { id = i2; r = r2; }
-            if latest.load(Ordering::Relaxed) > id { continue; }
-            let MReq::Cells { from, to, hidden, btn, cells } = r;
-            let (t0, t1) = (from.div_euclid(10), to.div_euclid(10) + 1);
-            let cells = mouse_cells(&conn, grid, t0, t1, &hidden, btn, &cells);
-            let f = flt(&hidden);
-            let (buttons, avg) = if cells.is_empty() {
-                // pas de sélection : stats globales (molette incluse), durée moyenne disponible
-                let buttons = pairs(&conn, &format!("SELECT btn, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2{f} GROUP BY btn"), t0, t1);
-                let avg = conn.query_row(
-                    &format!("SELECT COALESCE(SUM(p_sum),0), COALESCE(SUM(p_n),0) FROM mouse_b WHERE t>=?1 AND t<?2{f}"),
-                    params![t0, t1],
-                    |r| { let (s, n): (i64, i64) = (r.get(0)?, r.get(1)?); Ok(if n > 0 { Some(s as f64 / n as f64) } else { None }) },
-                ).ok().flatten();
-                (buttons, avg)
-            } else {
-                // sélection : stats limitées aux cases choisies (pas de durée par case dans la base)
-                let cell_list = list(&cells.iter().map(|c| c.cell).collect::<Vec<_>>());
-                let cond = format!(" AND ((res=1 AND cell IN ({cell_list})) OR (res=0 AND cell IN ({})))", {
-                    let (sx, sy) = ((grid.0 / 64).max(1), (grid.1 / 36).max(1));
-                    let mut set = std::collections::BTreeSet::new();
-                    for &cell in &cells.iter().map(|c| c.cell).collect::<Vec<_>>() {
-                        let (col, row) = (cell % grid.0, cell / grid.0);
-                        set.insert((row / sy) * 64 + col / sx);
-                    }
-                    list(&set.into_iter().collect::<Vec<_>>())
-                });
-                let buttons = pairs(&conn, &format!("SELECT btn, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND btn IN ('L','R','M','A'){f}{cond} GROUP BY btn"), t0, t1);
-                (buttons, None)
-            };
-            let total: i64 = buttons.iter().filter(|(b, _)| matches!(b.as_str(), "L" | "R" | "M" | "X1" | "X2")).map(|(_, n)| *n).sum();
-            let mut apps: Vec<(i64, i64)> = vec![];
-            let sql = if cells.is_empty() {
-                format!("SELECT app, SUM(n) FROM mouse_b WHERE t>=?1 AND t<?2 AND btn IN ('L','R','M','X1','X2'){f} GROUP BY app ORDER BY 2 DESC LIMIT 10")
-            } else {
-                let cell_list = list(&cells.iter().map(|c| c.cell).collect::<Vec<_>>());
-                format!("SELECT app, SUM(n) FROM click_b WHERE t>=?1 AND t<?2 AND btn IN ('L','R','M','A'){f} AND cell IN ({cell_list}) GROUP BY app ORDER BY 2 DESC LIMIT 10")
-            };
-            if let Ok(mut st) = conn.prepare(&sql) {
-                if let Ok(rows) = st.query_map(params![t0, t1], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0)))) {
-                    for row in rows.flatten() { apps.push(row); }
-                }
+        while let Ok(r) = req_rx.recv() {
+            let (mut h, mut s) = (None, None);
+            let mut put = |r: MReq| match r { MReq::Heat { .. } => h = Some(r), MReq::Stats { .. } => s = Some(r) };
+            put(r);
+            while let Ok(r) = req_rx.try_recv() { put(r); }
+            if let Some(MReq::Heat { from, to, hidden, btn }) = h {
+                let cells = heat_query(&conn, grid, from.div_euclid(10), to.div_euclid(10) + 1, &hidden, btn);
+                let _ = mtx.send(MMsg::Heat(HeatResult { cells, grid, screen }));
             }
-            let _ = mtx.send(MMsg::Cells(MouseResult { cells, grid, screen, total, buttons, apps, span: to - from, avg_press_ms: avg }));
+            if let Some(MReq::Stats { from, to, hidden, btn, cells }) = s {
+                let res = stats_query(&conn, grid, from.div_euclid(10), to.div_euclid(10) + 1, &hidden, btn, &cells, to - from);
+                let _ = mtx.send(MMsg::Stats(res));
+            }
             ctx.request_repaint();
         }
     }).expect("thread");
