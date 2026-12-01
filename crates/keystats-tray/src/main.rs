@@ -107,7 +107,8 @@ fn main() {
 
     let rgba = include_bytes!("../assets/icon-32.rgba").to_vec();
     let icon = Icon::from_rgba(rgba, 32, 32).expect("icône invalide");
-    let tray = TrayIconBuilder::with_id(TRAY_ID)
+    let tray = TrayIconBuilder::new()
+        .with_id(TRAY_ID)        
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip("KeyStats")
