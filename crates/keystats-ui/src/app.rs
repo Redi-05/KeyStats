@@ -99,15 +99,15 @@ pub struct App {
     last_refresh: Instant,
 }
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, path: PathBuf) -> Self {
-        crate::theme::apply(&cc.egui_ctx);
+    pub fn new(ctx: egui::Context, path: PathBuf) -> Self {
+        crate::theme::apply(&ctx);
         let latest = Arc::new(AtomicU64::new(0));
-        let mut kb = Keyboard::new(cc.egui_ctx.clone(), path.clone());
-        let mouse = Mouse::new(cc.egui_ctx.clone(), path.clone());
+        let mut kb = Keyboard::new(ctx.clone(), path.clone());
+        let mouse = Mouse::new(ctx.clone(), path.clone());
         let settings_path = path.with_file_name("ui-settings.ini");
         let cfg = settings::load(&settings_path);
         kb.import(&cfg);
-        let (tx, rx) = data::spawn(path, cc.egui_ctx.clone(), latest.clone());
+        let (tx, rx) = data::spawn(path, ctx, latest.clone());
         let g = |k: &str| cfg.get(k).map(|s| s.as_str());
         let mut app = Self {
             tx, rx, latest, req: 0, cache_step: None, confirmed: None, pending: None, loading: false,

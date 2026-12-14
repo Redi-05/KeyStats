@@ -143,7 +143,17 @@ fn detail(c: &Connection, sel: DetailSel, from: i64, to: i64, hidden: &[i64]) ->
     if !sel.global {
         let mut pats = vec![];
         for k in sel.keys.iter().take(8) {
-            if let Ok(Some(name)) = c.query_row("SELECT name FROM keys WHERE id=?1", params![k], |r| r.get::<_, Option<String>>(0)) {
+            let mut names = vec![];
+            if let Ok(Some(nm)) = c.query_row("SELECT name FROM keys WHERE id=?1", params![k], |r| r.get::<_, Option<String>>(0)) {
+                if !nm.is_empty() { names.push(nm); }
+            }
+            let fallback = keystats_db::keys::char_from_key_id(*k)
+                .map(keystats_db::keys::char_label)
+                .or_else(|| keystats_db::keys::fixed_name(*k).map(String::from));
+            if let Some(fb) = fallback {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&fb)) { names.push(fb); }
+            }
+            for name in names {
                 let esc = name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
                 vals.push(Value::Text(format!("%+{esc}")));
                 pats.push(format!("combo LIKE ?{} ESCAPE '\\'", vals.len()));
