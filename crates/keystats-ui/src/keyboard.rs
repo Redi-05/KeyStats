@@ -7,6 +7,7 @@ use crate::timectl::{fmt_range, local_naive};
 use crate::ui_extra::*;
 use crate::widgets::{clicked_outside, icon_toggle, popup, tri, H};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Id, Rect, Sense, Stroke, Ui};
+use keystats_db::keys::{char_from_key_id, char_label, fixed_name, is_char_key, is_numpad_key, Layout};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -24,93 +25,6 @@ pub struct KbEnv<'a> {
     pub colors: &'a HashMap<i64, Color32>,
 }
 
-// ---------------- layouts ----------------
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Layout { QwertyUs, QwertyIso, AzertyFr, AzertyBe, QwertzDe }
-
-impl Layout {
-    const ALL: [Layout; 5] = [Layout::QwertyUs, Layout::QwertyIso, Layout::AzertyFr, Layout::AzertyBe, Layout::QwertzDe];
-    fn name(self) -> &'static str {
-        match self {
-            Layout::QwertyUs => "QWERTY (US)", Layout::QwertyIso => "QWERTY (ISO)", Layout::AzertyFr => "AZERTY (FR)",
-            Layout::AzertyBe => "AZERTY (BE)", Layout::QwertzDe => "QWERTZ (DE)",
-        }
-    }
-    fn iso(self) -> bool { self != Layout::QwertyUs }
-    fn label(self, id: i64) -> Option<&'static str> {
-        let o = match self {
-            Layout::AzertyFr => az_fr(id),
-            Layout::AzertyBe => az_be(id).or_else(|| az_fr(id)),
-            Layout::QwertzDe => qwertz(id),
-            _ => None,
-        };
-        o.or_else(|| {
-            if self == Layout::QwertyIso && id == 0x02B { return Some("#"); }
-            if self == Layout::QwertyIso && id == 0x056 { return Some("\\"); }
-            us(id)
-        })
-    }
-}
-
-fn us(id: i64) -> Option<&'static str> {
-    Some(match id {
-        0x029 => "`", 0x002 => "1", 0x003 => "2", 0x004 => "3", 0x005 => "4", 0x006 => "5", 0x007 => "6", 0x008 => "7",
-        0x009 => "8", 0x00A => "9", 0x00B => "0", 0x00C => "-", 0x00D => "=",
-        0x010 => "Q", 0x011 => "W", 0x012 => "E", 0x013 => "R", 0x014 => "T", 0x015 => "Y", 0x016 => "U", 0x017 => "I",
-        0x018 => "O", 0x019 => "P", 0x01A => "[", 0x01B => "]", 0x02B => "\\",
-        0x01E => "A", 0x01F => "S", 0x020 => "D", 0x021 => "F", 0x022 => "G", 0x023 => "H", 0x024 => "J", 0x025 => "K",
-        0x026 => "L", 0x027 => ";", 0x028 => "'",
-        0x056 => "<", 0x02C => "Z", 0x02D => "X", 0x02E => "C", 0x02F => "V", 0x030 => "B", 0x031 => "N", 0x032 => "M",
-        0x033 => ",", 0x034 => ".", 0x035 => "/",
-        _ => return None,
-    })
-}
-fn az_fr(id: i64) -> Option<&'static str> {
-    Some(match id {
-        0x029 => "²", 0x002 => "&", 0x003 => "é", 0x004 => "\"", 0x005 => "'", 0x006 => "(", 0x007 => "-", 0x008 => "è",
-        0x009 => "_", 0x00A => "ç", 0x00B => "à", 0x00C => ")", 0x00D => "=",
-        0x010 => "A", 0x011 => "Z", 0x01A => "^", 0x01B => "$", 0x02B => "*",
-        0x01E => "Q", 0x027 => "M", 0x028 => "ù", 0x056 => "<",
-        0x02C => "W", 0x032 => ",", 0x033 => ";", 0x034 => ":", 0x035 => "!",
-        _ => return None,
-    })
-}
-fn az_be(id: i64) -> Option<&'static str> {
-    Some(match id {
-        0x007 => "§", 0x009 => "!", 0x00C => ")", 0x00D => "-", 0x01A => "^", 0x01B => "$", 0x02B => "µ",
-        0x033 => ";", 0x034 => ":", 0x035 => "=",
-        _ => return None,
-    })
-}
-fn qwertz(id: i64) -> Option<&'static str> {
-    Some(match id {
-        0x029 => "^", 0x00C => "ß", 0x00D => "´", 0x015 => "Z", 0x02C => "Y", 0x01A => "Ü", 0x01B => "+", 0x02B => "#",
-        0x027 => "Ö", 0x028 => "Ä", 0x056 => "<", 0x035 => "-",
-        _ => return None,
-    })
-}
-fn fixed(id: i64) -> Option<&'static str> {
-    Some(match id {
-        0x001 => "Échap", 0x00E => "Retour", 0x00F => "Tab", 0x01C => "Entrée", 0x01D | 0x11D => "Ctrl", 0x02A | 0x036 => "Maj",
-        0x037 => "*", 0x038 => "Alt", 0x039 => "Espace", 0x03A => "Verr Maj",
-        0x03B => "F1", 0x03C => "F2", 0x03D => "F3", 0x03E => "F4", 0x03F => "F5", 0x040 => "F6", 0x041 => "F7", 0x042 => "F8",
-        0x043 => "F9", 0x044 => "F10", 0x057 => "F11", 0x058 => "F12",
-        0x045 => "Verr Num", 0x046 => "Arrêt défil", 0x213 => "Pause", 0x22C => "Impr",
-        0x047 => "7", 0x048 => "8", 0x049 => "9", 0x04A => "-", 0x04B => "4", 0x04C => "5", 0x04D => "6", 0x04E => "+",
-        0x04F => "1", 0x050 => "2", 0x051 => "3", 0x052 => "0", 0x053 => ".", 0x11C => "Entrée", 0x135 => "/",
-        0x138 => "Alt Gr", 0x147 => "Origine", 0x149 => "Pg préc.", 0x14F => "Fin", 0x151 => "Pg suiv.", 0x152 => "Inser",
-        0x153 => "Suppr", 0x15B | 0x15C => "Win", 0x15D => "Menu",
-        0x148 => "Haut", 0x150 => "Bas", 0x14B => "Gauche", 0x14D => "Droite",
-        0x27C => "F13", 0x27D => "F14", 0x27E => "F15", 0x27F => "F16", 0x280 => "F17", 0x281 => "F18", 0x282 => "F19",
-        0x283 => "F20", 0x284 => "F21", 0x285 => "F22", 0x286 => "F23", 0x287 => "F24",
-        0x2AD => "Muet", 0x2AE => "Vol -", 0x2AF => "Vol +", 0x2B0 => "Piste +", 0x2B1 => "Piste -", 0x2B2 => "Stop",
-        0x2B3 => "Lecture", 0x2B4 => "Mail", 0x2B5 => "Média", 0x2B6 => "App 1", 0x2B7 => "App 2",
-        0x2A6 => "Nav. préc.", 0x2A7 => "Nav. suiv.", 0x2A8 => "Actualiser", 0x2A9 => "Nav. stop", 0x2AA => "Recherche",
-        0x2AB => "Favoris", 0x2AC => "Accueil", 0x25F => "Veille", 0x203 => "Ctrl+Pause", 0x2FA => "Play", 0x2FB => "Zoom",
-        _ => return None,
-    })
-}
-
 // ---------------- géométrie (unités de touche) ----------------
 type P = (f32, f32, f32, f32);
 struct K { id: i64, parts: Vec<P> }
@@ -119,20 +33,22 @@ fn shift(v: Vec<K>, dx: f32, dy: f32) -> Vec<K> {
     v.into_iter().map(|key| K { id: key.id, parts: key.parts.into_iter().map(|(x, y, w, h)| (x + dx, y + dy, w, h)).collect() }).collect()
 }
 
-fn main_block(iso: bool) -> Vec<K> {
+fn main_block(layout: Layout) -> Vec<K> {
+    let iso = layout.iso();
+    let lk = |sc: i64, x: f32, y: f32, w: f32, h: f32| k(layout.key_id_for_scan(sc), x, y, w, h);
     let mut v = vec![];
-    for (i, id) in std::iter::once(0x029_i64).chain(0x002..=0x00D_i64).enumerate() { v.push(k(id, i as f32, 0.0, 1.0, 1.0)); }
+    for (i, sc) in std::iter::once(0x029_i64).chain(0x002..=0x00D_i64).enumerate() { v.push(lk(sc, i as f32, 0.0, 1.0, 1.0)); }
     v.push(k(0x00E, 13.0, 0.0, 2.0, 1.0));
     v.push(k(0x00F, 0.0, 1.0, 1.5, 1.0));
-    for (i, id) in (0x010..=0x01B_i64).enumerate() { v.push(k(id, 1.5 + i as f32, 1.0, 1.0, 1.0)); }
+    for (i, sc) in (0x010..=0x01B_i64).enumerate() { v.push(lk(sc, 1.5 + i as f32, 1.0, 1.0, 1.0)); }
     if iso { v.push(K { id: 0x01C, parts: vec![(13.5, 1.0, 1.5, 1.0), (13.75, 2.0, 1.25, 1.0)] }); }
-    else { v.push(k(0x02B, 13.5, 1.0, 1.5, 1.0)); }
+    else { v.push(lk(0x02B, 13.5, 1.0, 1.5, 1.0)); }
     v.push(k(0x03A, 0.0, 2.0, 1.75, 1.0));
-    for (i, id) in (0x01E..=0x028_i64).enumerate() { v.push(k(id, 1.75 + i as f32, 2.0, 1.0, 1.0)); }
-    if iso { v.push(k(0x02B, 12.75, 2.0, 1.0, 1.0)); } else { v.push(k(0x01C, 12.75, 2.0, 2.25, 1.0)); }
-    if iso { v.push(k(0x02A, 0.0, 3.0, 1.25, 1.0)); v.push(k(0x056, 1.25, 3.0, 1.0, 1.0)); }
+    for (i, sc) in (0x01E..=0x028_i64).enumerate() { v.push(lk(sc, 1.75 + i as f32, 2.0, 1.0, 1.0)); }
+    if iso { v.push(lk(0x02B, 12.75, 2.0, 1.0, 1.0)); } else { v.push(k(0x01C, 12.75, 2.0, 2.25, 1.0)); }
+    if iso { v.push(k(0x02A, 0.0, 3.0, 1.25, 1.0)); v.push(lk(0x056, 1.25, 3.0, 1.0, 1.0)); }
     else { v.push(k(0x02A, 0.0, 3.0, 2.25, 1.0)); }
-    for (i, id) in (0x02C..=0x035_i64).enumerate() { v.push(k(id, 2.25 + i as f32, 3.0, 1.0, 1.0)); }
+    for (i, sc) in (0x02C..=0x035_i64).enumerate() { v.push(lk(sc, 2.25 + i as f32, 3.0, 1.0, 1.0)); }
     v.push(k(0x036, 12.25, 3.0, 2.75, 1.0));
     v.push(k(0x01D, 0.0, 4.0, 1.25, 1.0));
     v.push(k(0x15B, 1.25, 4.0, 1.25, 1.0));
@@ -175,11 +91,11 @@ fn row_of(ids: &[i64], kw: f32) -> (Vec<K>, f32, f32) {
 #[derive(Clone, Copy)]
 struct Opts { extra: bool, counts: bool }
 
-struct Geo { keys: Vec<K>, w: f32, h: f32 }
+struct Geo { keys: Vec<K>, w: f32, h: f32, sizing_h: f32 }
 
-fn build(iso: bool, o: &Opts, result_ids: &[i64]) -> Geo {
+fn build(layout: Layout, o: &Opts, result_ids: &[i64]) -> Geo {
     let oy = 1.5;
-    let mut keys = shift(main_block(iso), 0.0, oy);
+    let mut keys = shift(main_block(layout), 0.0, oy);
     keys.extend(fn_row());
     let mut x = 15.25;
     keys.extend(shift(nav_block(), x, oy));
@@ -189,33 +105,41 @@ fn build(iso: bool, o: &Opts, result_ids: &[i64]) -> Geo {
     x += 4.0;
     let (main_w, main_h) = (x, oy + 5.0);
     let mut h = main_h;
+    let sizing_h = if o.extra { 12.25 } else { main_h };
     if o.extra {
-        let mut blocks: Vec<(Vec<K>, f32, f32)> = vec![];
-        if !iso { blocks.push((vec![k(0x056, 0.0, 0.0, 1.0, 1.0)], 1.0, 1.0)); }
+        let y0 = main_h + 0.75;
         let f_ids: Vec<K> = (0x27C..=0x287_i64).enumerate().map(|(i, id)| k(id, (i % 6) as f32, (i / 6) as f32, 1.0, 1.0)).collect();
-        blocks.push((f_ids, 6.0, 2.0));
-        blocks.push(row_of(&[0x2AD, 0x2AE, 0x2AF, 0x2B1, 0x2B0, 0x2B2, 0x2B3], 1.5));
-        blocks.push(row_of(&[0x2A6, 0x2A7, 0x2A8, 0x2A9, 0x2AA, 0x2AB, 0x2AC], 1.5));
-        blocks.push(row_of(&[0x2B4, 0x2B5, 0x2B6, 0x2B7, 0x25F, 0x203, 0x2FA, 0x2FB], 1.5));
-        let mut drawn: HashSet<i64> = keys.iter().map(|key| key.id).collect();
-        for (b, _, _) in &blocks { for key in b { drawn.insert(key.id); } }
-        let mut unknown: Vec<i64> = result_ids.iter().copied().filter(|i| !drawn.contains(i)).collect();
+        let (media, _, _) = row_of(&[0x2AD, 0x2AE, 0x2AF, 0x2B1, 0x2B0, 0x2B2, 0x2B3], 1.5);
+        let (nav_b, _, _) = row_of(&[0x2A6, 0x2A7, 0x2A8, 0x2A9, 0x2AA, 0x2AB, 0x2AC], 1.5);
+        let (apps_b, _, _) = row_of(&[0x2B4, 0x2B5, 0x2B6, 0x2B7, 0x25F, 0x203, 0x2FA, 0x2FB], 1.5);
+        keys.extend(shift(f_ids, 0.0, y0));
+        keys.extend(shift(media, 6.5, y0));
+        keys.extend(shift(nav_b, 6.5, y0 + 1.0));
+        keys.extend(shift(apps_b, 0.0, y0 + 2.5));
+
+        let mut cy = y0 + 4.0;
+        let drawn: HashSet<i64> = keys.iter().map(|key| key.id).collect();
+        let mut other_chars: Vec<i64> = result_ids.iter().copied().filter(|i| !drawn.contains(i) && is_char_key(*i)).collect();
+        other_chars.sort();
+        if !other_chars.is_empty() {
+            let cols = 22usize;
+            let rows = (other_chars.len() + cols - 1) / cols;
+            let v: Vec<K> = other_chars.iter().enumerate().map(|(i, id)| k(*id, (i % cols) as f32, (i / cols) as f32, 1.0, 1.0)).collect();
+            keys.extend(shift(v, 0.0, cy));
+            cy += rows as f32 + 0.5;
+        }
+        let mut unknown: Vec<i64> = result_ids.iter().copied().filter(|i| !drawn.contains(i) && !is_char_key(*i)).collect();
         unknown.sort();
         if !unknown.is_empty() {
-            let rows = (unknown.len() + 7) / 8;
-            let v: Vec<K> = unknown.iter().enumerate().map(|(i, id)| k(*id, (i % 8) as f32 * 1.5, (i / 8) as f32, 1.5, 1.0)).collect();
-            blocks.push((v, unknown.len().min(8) as f32 * 1.5, rows as f32));
+            let cols = 15usize;
+            let rows = (unknown.len() + cols - 1) / cols;
+            let v: Vec<K> = unknown.iter().enumerate().map(|(i, id)| k(*id, (i % cols) as f32 * 1.5, (i / cols) as f32, 1.5, 1.0)).collect();
+            keys.extend(shift(v, 0.0, cy));
+            cy += rows as f32 + 0.5;
         }
-        let (mut cx, mut cy, mut rh) = (0.0_f32, main_h + 0.75, 0.0_f32);
-        for (b, bw, bh) in blocks {
-            if cx > 0.0 && cx + bw > main_w { cx = 0.0; cy += rh + 0.5; rh = 0.0; }
-            keys.extend(shift(b, cx, cy));
-            cx += bw + 0.5;
-            rh = rh.max(bh);
-        }
-        h = cy + rh;
+        h = (cy - 0.5).max(y0 + 3.5);
     }
-    Geo { keys, w: main_w, h }
+    Geo { keys, w: main_w, h, sizing_h }
 }
 
 // ---------------- couleurs ----------------
@@ -327,7 +251,7 @@ impl Keyboard {
     /// Réglages à conserver entre deux lancements / mises à jour.
     pub fn export(&self) -> Vec<(String, String)> {
         let li = Layout::ALL.iter().position(|l| *l == self.layout).unwrap_or(2);
-        let mut dis: Vec<i64> = self.disabled.iter().copied().filter(|i| *i < 0x1000).collect();
+        let mut dis: Vec<i64> = self.disabled.iter().copied().filter(|i| *i >= 0 && *i <= 0x120000).collect();
         dis.sort();
         vec![
             ("kb.layout".into(), li.to_string()),
@@ -349,10 +273,15 @@ impl Keyboard {
     }
 
     fn key_name(&self, id: i64) -> String {
-        self.layout.label(id).map(|s| s.to_string())
-            .or_else(|| fixed(id).map(|s| s.to_string()))
+        if let Some(c) = char_from_key_id(id) { return char_label(c); }
+        fixed_name(id).map(|s| s.to_string())
             .or_else(|| self.result.as_ref().and_then(|r| r.names.get(&id).cloned()))
             .unwrap_or_else(|| format!("#{id:X}"))
+    }
+
+    fn key_list_name(&self, id: i64) -> String {
+        let base = self.key_name(id);
+        if is_numpad_key(id) { format!("{base} (pavé)") } else { base }
     }
 
     fn poll(&mut self) {
@@ -427,43 +356,81 @@ impl Keyboard {
         sorted.sort();
 
         ui.painter().rect_filled(kb_area, 0.0, BG0);
-        let geo = build(self.layout.iso(), &self.opt, &result_ids);
+        let geo = build(self.layout, &self.opt, &result_ids);
         let pad = 12.0;
-        let u = ((kb_area.width() - 2.0 * pad) / geo.w).min((kb_area.height() - strip_h - pad) / geo.h).clamp(14.0, 64.0);
-        let origin = pos2(kb_area.center().x - geo.w * u / 2.0, kb_area.min.y + strip_h);
+        let u = ((kb_area.width() - 2.0 * pad) / geo.w).min((kb_area.height() - strip_h - pad) / geo.sizing_h).clamp(14.0, 64.0);
         let (fs, cs) = ((u * 0.28).clamp(8.0, 14.0), (u * 0.22).clamp(7.0, 11.0));
-        let p = ui.painter_at(kb_area);
         let ptr = ctx.input(|i| i.pointer.hover_pos());
         let on_btn = ptr.map_or(false, |pp| btn_rects.iter().any(|b| b.contains(pp)));
-        let mut hovered_key: Option<i64> = None;
-        let mut draw_order: Vec<(usize, bool)> = vec![];
-        for (idx, key) in geo.keys.iter().enumerate() {
-            let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u))).collect();
-            let over = !on_btn && ptr.map_or(false, |pp| aside.contains(pp)) && rects.iter().any(|rc| ui.rect_contains_pointer(*rc));
-            if over { hovered_key = Some(key.id); }
-            draw_order.push((idx, over));
-        }
-        draw_order.sort_by_key(|(_, over)| *over);
-
         let (clicked, pressed, down, mods) = ctx.input(|i| (i.pointer.primary_clicked(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers));
-        if self.filter_mode {
-            if pressed { if let Some(id) = hovered_key { self.drag_target = Some(self.disabled.contains(&id)); } }
-            if !down { self.drag_target = None; }
-            if let (Some(enable), Some(id)) = (self.drag_target, hovered_key) {
-                if enable { self.disabled.remove(&id); } else { self.disabled.insert(id); }
-            }
-        } else {
-            self.drag_target = None;
-            if clicked {
-                if let Some(id) = hovered_key {
-                    if mods.shift || mods.ctrl || mods.command {
-                        if !self.pinned.remove(&id) { self.pinned.insert(id); }
-                    } else { self.pinned.clear(); self.pinned.insert(id); }
-                } else if let Some(pp) = ctx.input(|i| i.pointer.interact_pos()) {
-                    if aside.contains(pp) && !on_btn && ctx.layer_id_at(pp) == Some(ui.layer_id()) { self.pinned.clear(); }
+        let panel_layer = ui.layer_id();
+        let mut hovered_key: Option<i64> = None;
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(aside), |ui| {
+            egui::ScrollArea::vertical().id_salt("kb_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                let (canvas, _) = ui.allocate_exact_size(vec2(ui.available_width(), geo.h * u), Sense::hover());
+                let origin = pos2(canvas.center().x - geo.w * u / 2.0, canvas.min.y);
+                let mut draw_order: Vec<(usize, bool)> = vec![];
+                for (idx, key) in geo.keys.iter().enumerate() {
+                    let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u))).collect();
+                    let over = !on_btn && ptr.map_or(false, |pp| aside.contains(pp) && rects.iter().any(|rc| rc.contains(pp)));
+                    if over { hovered_key = Some(key.id); }
+                    draw_order.push((idx, over));
                 }
-            }
-        }
+                draw_order.sort_by_key(|(_, over)| *over);
+
+                if self.filter_mode {
+                    if pressed { if let Some(id) = hovered_key { self.drag_target = Some(self.disabled.contains(&id)); } }
+                    if !down { self.drag_target = None; }
+                    if let (Some(enable), Some(id)) = (self.drag_target, hovered_key) {
+                        if enable { self.disabled.remove(&id); } else { self.disabled.insert(id); }
+                    }
+                } else {
+                    self.drag_target = None;
+                    if clicked {
+                        if let Some(id) = hovered_key {
+                            if mods.shift || mods.ctrl || mods.command {
+                                if !self.pinned.remove(&id) { self.pinned.insert(id); }
+                            } else { self.pinned.clear(); self.pinned.insert(id); }
+                        } else if let Some(pp) = ctx.input(|i| i.pointer.interact_pos()) {
+                            if aside.contains(pp) && !on_btn && ctx.layer_id_at(pp) == Some(panel_layer) { self.pinned.clear(); }
+                        }
+                    }
+                }
+
+                let p = ui.painter();
+                for (idx, over) in draw_order {
+                    let key = &geo.keys[idx];
+                    let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u)).shrink(1.5)).collect();
+                    let n = counts.get(&key.id).copied().unwrap_or(0);
+                    let off = self.disabled.contains(&key.id);
+                    let fill = if off { Color32::from_rgb(20, 21, 23) } else if n == 0 { BG2 } else { heat(norm(self.scale, n, max, &sorted)) };
+                    let is_pinned = self.pinned.contains(&key.id);
+                    let stroke = if is_pinned { Stroke::new(2.0_f32, ACCENT_HI) } else if over { st(ACCENT_HI) } else if self.filter_mode && !off { st(ACCENT) } else if off { st(BG2) } else { st(BG0) };
+                    for rc in &rects { p.rect_filled(*rc, 0.0, fill); }
+                    for rc in &rects { p.rect_stroke(*rc, 0.0, stroke); }
+                    let tc = if off { Color32::from_rgb(70, 72, 78) } else if lum(fill) > 150.0 { Color32::from_rgb(20, 22, 25) } else { Color32::from_rgb(235, 238, 240) };
+                    let r0 = rects[0];
+                    let last = rects[rects.len() - 1];
+                    match key.id {
+                        0x148 | 0x150 | 0x14B | 0x14D => {
+                            let (dx, dy) = match key.id { 0x148 => (0.0, -1.0), 0x150 => (0.0, 1.0), 0x14B => (-1.0, 0.0), _ => (1.0, 0.0) };
+                            tri(ui, pos2(r0.center().x, r0.min.y + r0.height() * 0.38), dx, dy, tc);
+                        }
+                        0x039 => {}
+                        id => {
+                            let mut lab = self.key_name(id);
+                            let maxc = ((r0.width() / (fs * 0.55)) as usize).max(3);
+                            if lab.chars().count() > maxc { lab = lab.chars().take(maxc).collect(); }
+                            p.text(r0.min + vec2(4.0, 2.0), Align2::LEFT_TOP, lab, FontId::proportional(fs), tc);
+                        }
+                    }
+                    if self.opt.counts && u >= 22.0 && n > 0 && !off {
+                        p.text(pos2(last.center().x, last.max.y - 2.0), Align2::CENTER_BOTTOM, fmt_compact(n), FontId::proportional(cs), tc);
+                    }
+                }
+            });
+        });
 
         let mut shown: Vec<i64> = if !self.pinned.is_empty() { self.pinned.iter().copied().collect() } else { hovered_key.into_iter().collect() };
         shown.sort();
@@ -481,39 +448,8 @@ impl Keyboard {
                 self.last_dq = Some(dq);
             } else if dchanged { ctx.request_repaint_after(Duration::from_millis(130)); }
         }
-
-        for (idx, over) in draw_order {
-            let key = &geo.keys[idx];
-            let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u)).shrink(1.5)).collect();
-            let n = counts.get(&key.id).copied().unwrap_or(0);
-            let off = self.disabled.contains(&key.id);
-            let fill = if off { Color32::from_rgb(20, 21, 23) } else if n == 0 { BG2 } else { heat(norm(self.scale, n, max, &sorted)) };
-            let is_pinned = self.pinned.contains(&key.id);
-            let stroke = if is_pinned { Stroke::new(2.0_f32, ACCENT_HI) } else if over { st(ACCENT_HI) } else if self.filter_mode && !off { st(ACCENT) } else if off { st(BG2) } else { st(BG0) };
-            for rc in &rects { p.rect_filled(*rc, 0.0, fill); }
-            for rc in &rects { p.rect_stroke(*rc, 0.0, stroke); }
-            let tc = if off { Color32::from_rgb(70, 72, 78) } else if lum(fill) > 150.0 { Color32::from_rgb(20, 22, 25) } else { Color32::from_rgb(235, 238, 240) };
-            let r0 = rects[0];
-            let last = rects[rects.len() - 1];
-            match key.id {
-                0x148 | 0x150 | 0x14B | 0x14D => {
-                    let (dx, dy) = match key.id { 0x148 => (0.0, -1.0), 0x150 => (0.0, 1.0), 0x14B => (-1.0, 0.0), _ => (1.0, 0.0) };
-                    tri(ui, pos2(r0.center().x, r0.min.y + r0.height() * 0.38), dx, dy, tc);
-                }
-                0x039 => {}
-                id => {
-                    let mut lab = self.key_name(id);
-                    let maxc = ((r0.width() / (fs * 0.55)) as usize).max(3);
-                    if lab.chars().count() > maxc { lab = lab.chars().take(maxc).collect(); }
-                    p.text(r0.min + vec2(4.0, 2.0), Align2::LEFT_TOP, lab, FontId::proportional(fs), tc);
-                }
-            }
-            if self.opt.counts && u >= 30.0 && n > 0 && !off {
-                p.text(pos2(last.center().x, last.max.y - 2.0), Align2::CENTER_BOTTOM, fmt_compact(n), FontId::proportional(cs), tc);
-            }
-        }
         if self.result.is_none() {
-            p.text(kb_area.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
+            ui.painter_at(kb_area).text(kb_area.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
         }
 
         self.legend(ui, kb_area, max, &sorted);
@@ -532,7 +468,10 @@ impl Keyboard {
                 ui.painter().text(b.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), TEXT);
                 if rs.clicked() {
                     if on { self.disabled.clear(); }
-                    else { for id in &all_ids { self.disabled.insert(*id); } for id in 0..0x300_i64 { self.disabled.insert(id); } }
+                    else {
+                        for id in &all_ids { self.disabled.insert(*id); }
+                        for key in &geo.keys { self.disabled.insert(key.id); }
+                    }
                 }
             }
         }
@@ -606,10 +545,12 @@ impl Keyboard {
             t
         };
         let title = if global { "Statistiques globales".to_string() } else {
-            let names: Vec<String> = shown.iter().take(4).map(|id| self.key_name(*id)).collect();
+            let names: Vec<String> = shown.iter().take(4).map(|id| self.key_list_name(*id)).collect();
             format!("{}{}", names.join(" + "), if shown.len() > 4 { format!(" + {}", shown.len() - 4) } else { String::new() })
         };
-        let subtitle = if single { format!("#{:X}", shown[0]) } else if global { format!("{} touches actives", der.used) } else { format!("{} touches", shown.len()) };
+        let subtitle = if single {
+            if let Some(c) = char_from_key_id(shown[0]) { format!("U+{:04X}", c as u32) } else { format!("#{:X}", shown[0]) }
+        } else if global { format!("{} touches actives", der.used) } else { format!("{} touches", shown.len()) };
         let want = if global {
             let mut ex: Vec<i64> = self.disabled.iter().copied().collect();
             ex.sort();
@@ -620,7 +561,7 @@ impl Keyboard {
         let secs = (period.1 - period.0).max(1) as f64;
         let rank = if single { der.rank.iter().position(|(k, _)| *k == shown[0]).map(|i| i + 1) } else { None };
         let press = key_press_ms(&totals, avg_global);
-        let top_keys: Vec<(String, i64)> = if global { der.rank.iter().take(8).map(|(id, n)| (self.key_name(*id), *n)).collect() } else { vec![] };
+        let top_keys: Vec<(String, i64)> = if global { der.rank.iter().take(8).map(|(id, n)| (self.key_list_name(*id), *n)).collect() } else { vec![] };
         let disabled_single = single && self.disabled.contains(&shown[0]);
         let inner = r.shrink(12.0);
         let mut unit = self.avg_unit;

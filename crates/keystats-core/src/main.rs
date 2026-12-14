@@ -28,11 +28,23 @@ fn main() {
     log("démarrage");
     if !winapp::single_instance("Local\\KeyStatsCore") { return; }
 
-    // Migration automatique et transparente avant toute collecte.
+    // Ouverture de la base v6 (ou création si neuve). Si une ancienne base v4/v5 est présente,
+    // on n'écrit rien dessus : on ouvre l'interface pour laisser l'utilisateur choisir son layout.
     let path = keystats_db::default_path();
-    let conn = match keystats_db::open_and_migrate(&path) {
-        Ok((c, rep)) => { if let Some(b) = rep.backup { log(&format!("migré v{}->v{}, sauvegarde {}", rep.from, rep.to, b.display())); } c }
-        Err(e) => { log(&format!("base : {e}")); return; }
+    let conn = match keystats_db::open_or_create(&path) {
+        Ok((c, rep)) => {
+            if rep.fresh { log(&format!("nouvelle base créée (v{})", rep.to)); }
+            c
+        }
+        Err(keystats_db::Error::MigrationRequired(v)) => {
+            log(&format!("base en v{v} : migration vers v{} requise, ouverture de keystats-ui", keystats_db::CURRENT));
+            winapp::launch_ui();
+            return;
+        }
+        Err(e) => {
+            log(&format!("base : {e}"));
+            return;
+        }
     };
 
     let rx = match hooks::install() {

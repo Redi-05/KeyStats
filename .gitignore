@@ -17,7 +17,11 @@
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
+*.db.*.bak
+*.bak
 *.sqlite
+ui-settings.ini
 
 # Éditeur / OS
 .vscode/

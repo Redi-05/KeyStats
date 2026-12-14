@@ -3,11 +3,12 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Debug, Clone)]
 pub enum Raw {
-    Key { down: bool, vk: u32, scan: u32, ext: bool, ts_ms: i64, hwnd: isize },
+    Key { down: bool, vk: u32, scan: u32, ext: bool, hkl: isize, ts_ms: i64, hwnd: isize },
     Mouse { kind: MouseKind, x: i32, y: i32, ts_ms: i64, hwnd: isize },
     Stop,
 }
@@ -21,6 +22,35 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Récupère la disposition clavier active (HKL) du thread qui reçoit réellement la frappe
+/// (gère aussi les fenêtres UWP / WinUI via `GetGUIThreadInfo`).
+unsafe fn foreground_hkl(fg: HWND) -> isize {
+    let mut gti = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    if GetGUIThreadInfo(0, &mut gti).is_ok() {
+        for h in [gti.hwndFocus, gti.hwndActive] {
+            if !h.0.is_null() {
+                let tid = GetWindowThreadProcessId(h, None);
+                if tid != 0 {
+                    let hkl = GetKeyboardLayout(tid);
+                    if !hkl.0.is_null() {
+                        return hkl.0 as isize;
+                    }
+                }
+            }
+        }
+    }
+    if !fg.0.is_null() {
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid != 0 {
+            let hkl = GetKeyboardLayout(tid);
+            if !hkl.0.is_null() {
+                return hkl.0 as isize;
+            }
+        }
+    }
+    GetKeyboardLayout(0).0 as isize
+}
+
 unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
@@ -28,8 +58,17 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         if !injected {
             let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             if let Some(tx) = TX.get() {
-                let _ = tx.send(Raw::Key { down, vk: k.vkCode, scan: k.scanCode, ext: k.flags.0 & 1 != 0,
-                    ts_ms: now_ms(), hwnd: GetForegroundWindow().0 as isize });
+                let fg = GetForegroundWindow();
+                let hkl = foreground_hkl(fg);
+                let _ = tx.send(Raw::Key {
+                    down,
+                    vk: k.vkCode,
+                    scan: k.scanCode,
+                    ext: k.flags.0 & 1 != 0,
+                    hkl,
+                    ts_ms: now_ms(),
+                    hwnd: fg.0 as isize,
+                });
             }
         }
     }
