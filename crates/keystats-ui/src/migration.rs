@@ -136,7 +136,8 @@ impl MigrationScreen {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     let avail = ui.available_rect_before_wrap();
-                    let card_w = avail.width().clamp(520.0, 820.0);
+                    let card_w = avail.width().clamp(560.0, 860.0);
+                    let inner_w = card_w - 44.0;
                     let left_pad = ((avail.width() - card_w) * 0.5).max(0.0);
 
                     ui.horizontal(|ui| {
@@ -146,8 +147,11 @@ impl MigrationScreen {
                             .stroke(st(BG3))
                             .inner_margin(Margin::same(22.0))
                             .show(ui, |ui| {
-                                ui.set_width(card_w - 44.0);
-                                action = self.card_contents(ui, ctx);
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    action = self.card_contents(ui, ctx, inner_w);
+                                });
                             });
                     });
                 });
@@ -156,13 +160,13 @@ impl MigrationScreen {
         action
     }
 
-    fn card_contents(&mut self, ui: &mut Ui, ctx: &egui::Context) -> MigAction {
+    fn card_contents(&mut self, ui: &mut Ui, ctx: &egui::Context, card_inner_w: f32) -> MigAction {
         let mut action = MigAction::None;
 
         ui.label(egui::RichText::new("Mise à jour KeyStats 1.1.0").size(22.0).color(ACCENT));
         ui.label(
             egui::RichText::new(format!(
-                "Migration de la base de données (schéma v{} → v{})",
+                "Migration de la base de données (schéma v{} -> v{})",
                 self.from_version,
                 keystats_db::CURRENT
             ))
@@ -171,64 +175,72 @@ impl MigrationScreen {
         );
         ui.add_space(12.0);
 
+        let box_w = card_inner_w - 24.0;
         egui::Frame::none()
             .fill(BG0)
             .stroke(st(BG2))
             .inner_margin(Margin::same(12.0))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(
-                        "Désormais, les touches sont enregistrées en fonction de la disposition active du clavier (le caractère tapé) et non plus selon leur position physique.",
-                    )
-                    .size(13.0)
-                    .color(TEXT),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Choisissez la disposition sous laquelle vos anciennes touches ont été enregistrées afin de convertir votre historique. Une sauvegarde complète (.bak) est créée automatiquement avant toute modification.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_DIM),
-                );
+                ui.vertical(|ui| {
+                    ui.set_min_width(box_w);
+                    ui.set_max_width(box_w);
+                    ui.label(
+                        egui::RichText::new(
+                            "Désormais, les touches sont enregistrées en fonction de la disposition active du clavier (le caractère tapé) et non plus selon leur position physique.",
+                        )
+                        .size(13.0)
+                        .color(TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Choisissez la disposition sous laquelle vos anciennes touches ont été enregistrées afin de convertir votre historique. Une sauvegarde complète (.bak) est créée automatiquement avant toute modification.",
+                        )
+                        .size(12.0)
+                        .color(TEXT_DIM),
+                    );
+                });
             });
 
         ui.add_space(16.0);
 
         match &self.state {
             MigState::Done(rep) => {
+                let done_w = card_inner_w - 28.0;
                 egui::Frame::none()
                     .fill(Color32::from_rgb(20, 48, 56))
                     .stroke(st(ACCENT))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Migration réussie (v{} → v{}) !",
-                                rep.from, rep.to
-                            ))
-                            .size(16.0)
-                            .color(ACCENT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Disposition appliquée : {}",
-                                self.choices[self.selected].layout.name
-                            ))
-                            .size(13.0)
-                            .color(TEXT),
-                        );
-                        if let Some(bak) = &rep.backup {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(done_w);
+                            ui.set_max_width(done_w);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Migration réussie (v{} -> v{}) !",
+                                    rep.from, rep.to
+                                ))
+                                .size(16.0)
+                                .color(ACCENT),
+                            );
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(format!("Sauvegarde créée : {}", bak.display()))
-                                    .size(11.5)
-                                    .color(TEXT_DIM),
+                                egui::RichText::new(format!(
+                                    "Disposition appliquée : {}",
+                                    self.choices[self.selected].layout.name
+                                ))
+                                .size(13.0)
+                                .color(TEXT),
                             );
-                        }
+                            if let Some(bak) = &rep.backup {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!("Sauvegarde créée : {}", bak.display()))
+                                        .size(11.5)
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                        });
                     });
                 ui.add_space(16.0);
                 let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -259,40 +271,47 @@ impl MigrationScreen {
         }
 
         // Deux colonnes : choix du layout à gauche, aperçu clavier + top touches à droite
-        let total_w = ui.available_width();
-        let left_w = 240.0_f32.min(total_w * 0.38);
-        let right_w = (total_w - left_w - 16.0).max(240.0);
+        let col_gap = 16.0;
+        let left_w = 230.0_f32.min(card_inner_w * 0.34);
+        let right_w = (card_inner_w - left_w - col_gap).max(260.0);
 
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.vertical(|ui| {
-                ui.set_width(left_w);
+                ui.set_min_width(left_w);
+                ui.set_max_width(left_w);
                 ui.label(egui::RichText::new("Disposition d'origine").size(12.0).color(TEXT_DIM));
                 ui.add_space(6.0);
+                let row_w = left_w - 12.0;
                 egui::Frame::none()
                     .fill(BG0)
                     .stroke(st(BG2))
                     .inner_margin(Margin::same(6.0))
                     .show(ui, |ui| {
-                        let row_w = left_w - 12.0;
-                        for (i, ch) in self.choices.iter().enumerate() {
-                            if radio_row(ui, row_w, &ch.layout.name, self.selected == i) {
-                                self.selected = i;
+                        ui.vertical(|ui| {
+                            ui.set_min_width(row_w);
+                            ui.set_max_width(row_w);
+                            for (i, ch) in self.choices.iter().enumerate() {
+                                if radio_row(ui, row_w, &ch.layout.name, self.selected == i) {
+                                    self.selected = i;
+                                }
+                                if let Some(b) = &ch.badge {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(26.0);
+                                        ui.label(egui::RichText::new(b).size(10.5).color(ACCENT));
+                                    });
+                                    ui.add_space(2.0);
+                                }
                             }
-                            if let Some(b) = &ch.badge {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(26.0);
-                                    ui.label(egui::RichText::new(b).size(10.5).color(ACCENT));
-                                });
-                                ui.add_space(2.0);
-                            }
-                        }
+                        });
                     });
             });
 
-            ui.add_space(16.0);
+            ui.add_space(col_gap);
 
             ui.vertical(|ui| {
-                ui.set_width(right_w);
+                ui.set_min_width(right_w);
+                ui.set_max_width(right_w);
                 let chosen = &self.choices[self.selected].layout;
                 ui.label(
                     egui::RichText::new(format!("Aperçu : {}", chosen.name))
@@ -308,22 +327,26 @@ impl MigrationScreen {
 
         if let MigState::Error(msg) = &self.state {
             ui.add_space(12.0);
+            let err_w = card_inner_w - 20.0;
             egui::Frame::none()
                 .fill(Color32::from_rgb(60, 22, 24))
                 .stroke(st(Color32::from_rgb(200, 75, 75)))
                 .inner_margin(Margin::same(10.0))
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(format!("Échec de la migration : {msg}"))
-                            .size(12.5)
-                            .color(Color32::from_rgb(255, 160, 160)),
-                    );
-                    ui.label(
-                        egui::RichText::new("La base d'origine n'a pas été modifiée.")
-                            .size(11.5)
-                            .color(TEXT_DIM),
-                    );
+                    ui.vertical(|ui| {
+                        ui.set_min_width(err_w);
+                        ui.set_max_width(err_w);
+                        ui.label(
+                            egui::RichText::new(format!("Échec de la migration : {msg}"))
+                                .size(12.5)
+                                .color(Color32::from_rgb(255, 160, 160)),
+                        );
+                        ui.label(
+                            egui::RichText::new("La base d'origine n'a pas été modifiée.")
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                        );
+                    });
                 });
         }
 
@@ -336,14 +359,13 @@ impl MigrationScreen {
             if flat_button(ui, Id::new("mig_quit"), "Quitter") {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(self.path.display().to_string())
-                        .size(11.0)
-                        .color(TEXT_DIM),
-                );
-            });
         });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!("Base : {}", self.path.display()))
+                .size(11.0)
+                .color(TEXT_DIM),
+        );
 
         action
     }
@@ -373,13 +395,14 @@ impl MigrationScreen {
 
         let pad = 8.0;
         let max_cols = 13.5_f32;
-        let u = ((w - 2.0 * pad) / max_cols).clamp(20.0, 34.0);
+        let u = ((w - 2.0 * pad) / max_cols).clamp(18.0, 34.0);
+        let kb_w = max_cols * u;
         let h = pad * 2.0 + 4.0 * u;
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         ui.painter().rect_filled(rect, 0.0, BG0);
         ui.painter().rect_stroke(rect, 0.0, st(BG2));
 
-        let origin = rect.min + vec2(pad, pad);
+        let origin = pos2(rect.center().x - kb_w * 0.5, rect.min.y + pad);
         for (ri, row) in rows.iter().enumerate() {
             for (ci, &sc) in row.iter().enumerate() {
                 let kr = Rect::from_min_size(
@@ -418,78 +441,84 @@ impl MigrationScreen {
             .color(TEXT_DIM),
         );
         ui.add_space(6.0);
+        let inner_w = w - 20.0;
         egui::Frame::none()
             .fill(BG0)
             .stroke(st(BG2))
             .inner_margin(Margin::same(10.0))
             .show(ui, |ui| {
-                ui.set_width(w - 20.0);
-                if self.preview.top_layout_keys.is_empty() {
+                ui.vertical(|ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    if self.preview.top_layout_keys.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Aucune touche alphanumérique trouvée dans l'ancienne base.")
+                                .size(12.0)
+                                .color(TEXT_DIM),
+                        );
+                        return;
+                    }
+                    let top: Vec<(String, i64)> = self
+                        .preview
+                        .top_layout_keys
+                        .iter()
+                        .take(8)
+                        .map(|&(sc, n)| {
+                            let name = layout
+                                .resolve_scan(sc)
+                                .map(|(_, s)| s.to_string())
+                                .unwrap_or_else(|| format!("#{sc:X}"));
+                            (name, n)
+                        })
+                        .collect();
+                    let max_n = top.first().map(|(_, n)| *n).unwrap_or(1).max(1);
+                    let gap = 10.0;
+                    let col_w = ((inner_w - gap) * 0.5).max(100.0);
+                    for row in 0..4 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for col in 0..2 {
+                                let idx = row + col * 4;
+                                if let Some((nm, n)) = top.get(idx) {
+                                    let (rr, _) = ui.allocate_exact_size(vec2(col_w, 20.0), Sense::hover());
+                                    let bar_w = rr.width() * (*n as f32 / max_n as f32);
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(rr.min, vec2(bar_w, rr.height())),
+                                        0.0,
+                                        shade(ACCENT, 0.28),
+                                    );
+                                    ui.painter().text(
+                                        pos2(rr.min.x + 6.0, rr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!("{}.  {}", idx + 1, nm),
+                                        FontId::proportional(12.5),
+                                        TEXT,
+                                    );
+                                    ui.painter().text(
+                                        pos2(rr.max.x - 6.0, rr.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        fmt_int(*n),
+                                        FontId::proportional(12.0),
+                                        TEXT_DIM,
+                                    );
+                                } else {
+                                    ui.allocate_exact_size(vec2(col_w, 20.0), Sense::hover());
+                                }
+                                if col == 0 {
+                                    ui.add_space(gap);
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("Aucune touche alphanumérique trouvée dans l'ancienne base.")
-                            .size(12.0)
-                            .color(TEXT_DIM),
+                        egui::RichText::new(
+                            "Vérifiez que ces touches correspondent bien à vos touches habituelles (ex. E, A, S… et non Q à la place de A).",
+                        )
+                        .size(11.0)
+                        .color(TEXT_DIM),
                     );
-                    return;
-                }
-                let top: Vec<(String, i64)> = self
-                    .preview
-                    .top_layout_keys
-                    .iter()
-                    .take(8)
-                    .map(|&(sc, n)| {
-                        let name = layout
-                            .resolve_scan(sc)
-                            .map(|(_, s)| s.to_string())
-                            .unwrap_or_else(|| format!("#{sc:X}"));
-                        (name, n)
-                    })
-                    .collect();
-                let max_n = top.first().map(|(_, n)| *n).unwrap_or(1).max(1);
-                let col_w = ((w - 28.0) * 0.5).max(100.0);
-                for row in 0..4 {
-                    ui.horizontal(|ui| {
-                        for col in 0..2 {
-                            let idx = row + col * 4;
-                            if let Some((nm, n)) = top.get(idx) {
-                                let (rr, _) = ui.allocate_exact_size(vec2(col_w, 20.0), Sense::hover());
-                                let bar_w = rr.width() * (*n as f32 / max_n as f32);
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(rr.min, vec2(bar_w, rr.height())),
-                                    0.0,
-                                    shade(ACCENT, 0.28),
-                                );
-                                ui.painter().text(
-                                    pos2(rr.min.x + 6.0, rr.center().y),
-                                    Align2::LEFT_CENTER,
-                                    format!("{}.  {}", idx + 1, nm),
-                                    FontId::proportional(12.5),
-                                    TEXT,
-                                );
-                                ui.painter().text(
-                                    pos2(rr.max.x - 6.0, rr.center().y),
-                                    Align2::RIGHT_CENTER,
-                                    fmt_int(*n),
-                                    FontId::proportional(12.0),
-                                    TEXT_DIM,
-                                );
-                            } else {
-                                ui.allocate_exact_size(vec2(col_w, 20.0), Sense::hover());
-                            }
-                            if col == 0 {
-                                ui.add_space(8.0);
-                            }
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Vérifiez que ces touches correspondent bien à vos touches habituelles (ex. E, A, S… et non Q à la place de A).",
-                    )
-                    .size(11.0)
-                    .color(TEXT_DIM),
-                );
+                });
             });
     }
 
