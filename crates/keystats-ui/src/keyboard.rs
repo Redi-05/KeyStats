@@ -91,7 +91,7 @@ fn row_of(ids: &[i64], kw: f32) -> (Vec<K>, f32, f32) {
 #[derive(Clone, Copy)]
 struct Opts { extra: bool, counts: bool }
 
-struct Geo { keys: Vec<K>, w: f32, h: f32 }
+struct Geo { keys: Vec<K>, w: f32, h: f32, sizing_h: f32 }
 
 fn build(layout: Layout, o: &Opts, result_ids: &[i64]) -> Geo {
     let oy = 1.5;
@@ -105,40 +105,41 @@ fn build(layout: Layout, o: &Opts, result_ids: &[i64]) -> Geo {
     x += 4.0;
     let (main_w, main_h) = (x, oy + 5.0);
     let mut h = main_h;
+    let sizing_h = if o.extra { 12.25 } else { main_h };
     if o.extra {
-        let mut blocks: Vec<(Vec<K>, f32, f32)> = vec![];
+        let y0 = main_h + 0.75;
         let f_ids: Vec<K> = (0x27C..=0x287_i64).enumerate().map(|(i, id)| k(id, (i % 6) as f32, (i / 6) as f32, 1.0, 1.0)).collect();
-        blocks.push((f_ids, 6.0, 2.0));
-        blocks.push(row_of(&[0x2AD, 0x2AE, 0x2AF, 0x2B1, 0x2B0, 0x2B2, 0x2B3], 1.5));
-        blocks.push(row_of(&[0x2A6, 0x2A7, 0x2A8, 0x2A9, 0x2AA, 0x2AB, 0x2AC], 1.5));
-        blocks.push(row_of(&[0x2B4, 0x2B5, 0x2B6, 0x2B7, 0x25F, 0x203, 0x2FA, 0x2FB], 1.5));
-        let mut drawn: HashSet<i64> = keys.iter().map(|key| key.id).collect();
-        for (b, _, _) in &blocks { for key in b { drawn.insert(key.id); } }
+        let (media, _, _) = row_of(&[0x2AD, 0x2AE, 0x2AF, 0x2B1, 0x2B0, 0x2B2, 0x2B3], 1.5);
+        let (nav_b, _, _) = row_of(&[0x2A6, 0x2A7, 0x2A8, 0x2A9, 0x2AA, 0x2AB, 0x2AC], 1.5);
+        let (apps_b, _, _) = row_of(&[0x2B4, 0x2B5, 0x2B6, 0x2B7, 0x25F, 0x203, 0x2FA, 0x2FB], 1.5);
+        keys.extend(shift(f_ids, 0.0, y0));
+        keys.extend(shift(media, 6.5, y0));
+        keys.extend(shift(nav_b, 6.5, y0 + 1.0));
+        keys.extend(shift(apps_b, 0.0, y0 + 2.5));
+
+        let mut cy = y0 + 4.0;
+        let drawn: HashSet<i64> = keys.iter().map(|key| key.id).collect();
         let mut other_chars: Vec<i64> = result_ids.iter().copied().filter(|i| !drawn.contains(i) && is_char_key(*i)).collect();
         other_chars.sort();
         if !other_chars.is_empty() {
-            let cols = 16usize;
+            let cols = 22usize;
             let rows = (other_chars.len() + cols - 1) / cols;
             let v: Vec<K> = other_chars.iter().enumerate().map(|(i, id)| k(*id, (i % cols) as f32, (i / cols) as f32, 1.0, 1.0)).collect();
-            blocks.push((v, other_chars.len().min(cols) as f32, rows as f32));
+            keys.extend(shift(v, 0.0, cy));
+            cy += rows as f32 + 0.5;
         }
         let mut unknown: Vec<i64> = result_ids.iter().copied().filter(|i| !drawn.contains(i) && !is_char_key(*i)).collect();
         unknown.sort();
         if !unknown.is_empty() {
-            let rows = (unknown.len() + 7) / 8;
-            let v: Vec<K> = unknown.iter().enumerate().map(|(i, id)| k(*id, (i % 8) as f32 * 1.5, (i / 8) as f32, 1.5, 1.0)).collect();
-            blocks.push((v, unknown.len().min(8) as f32 * 1.5, rows as f32));
+            let cols = 15usize;
+            let rows = (unknown.len() + cols - 1) / cols;
+            let v: Vec<K> = unknown.iter().enumerate().map(|(i, id)| k(*id, (i % cols) as f32 * 1.5, (i / cols) as f32, 1.5, 1.0)).collect();
+            keys.extend(shift(v, 0.0, cy));
+            cy += rows as f32 + 0.5;
         }
-        let (mut cx, mut cy, mut rh) = (0.0_f32, main_h + 0.75, 0.0_f32);
-        for (b, bw, bh) in blocks {
-            if cx > 0.0 && cx + bw > main_w { cx = 0.0; cy += rh + 0.5; rh = 0.0; }
-            keys.extend(shift(b, cx, cy));
-            cx += bw + 0.5;
-            rh = rh.max(bh);
-        }
-        h = cy + rh;
+        h = (cy - 0.5).max(y0 + 3.5);
     }
-    Geo { keys, w: main_w, h }
+    Geo { keys, w: main_w, h, sizing_h }
 }
 
 // ---------------- couleurs ----------------
@@ -357,41 +358,79 @@ impl Keyboard {
         ui.painter().rect_filled(kb_area, 0.0, BG0);
         let geo = build(self.layout, &self.opt, &result_ids);
         let pad = 12.0;
-        let u = ((kb_area.width() - 2.0 * pad) / geo.w).min((kb_area.height() - strip_h - pad) / geo.h).clamp(14.0, 64.0);
-        let origin = pos2(kb_area.center().x - geo.w * u / 2.0, kb_area.min.y + strip_h);
+        let u = ((kb_area.width() - 2.0 * pad) / geo.w).min((kb_area.height() - strip_h - pad) / geo.sizing_h).clamp(14.0, 64.0);
         let (fs, cs) = ((u * 0.28).clamp(8.0, 14.0), (u * 0.22).clamp(7.0, 11.0));
-        let p = ui.painter_at(kb_area);
         let ptr = ctx.input(|i| i.pointer.hover_pos());
         let on_btn = ptr.map_or(false, |pp| btn_rects.iter().any(|b| b.contains(pp)));
-        let mut hovered_key: Option<i64> = None;
-        let mut draw_order: Vec<(usize, bool)> = vec![];
-        for (idx, key) in geo.keys.iter().enumerate() {
-            let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u))).collect();
-            let over = !on_btn && ptr.map_or(false, |pp| aside.contains(pp)) && rects.iter().any(|rc| ui.rect_contains_pointer(*rc));
-            if over { hovered_key = Some(key.id); }
-            draw_order.push((idx, over));
-        }
-        draw_order.sort_by_key(|(_, over)| *over);
-
         let (clicked, pressed, down, mods) = ctx.input(|i| (i.pointer.primary_clicked(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers));
-        if self.filter_mode {
-            if pressed { if let Some(id) = hovered_key { self.drag_target = Some(self.disabled.contains(&id)); } }
-            if !down { self.drag_target = None; }
-            if let (Some(enable), Some(id)) = (self.drag_target, hovered_key) {
-                if enable { self.disabled.remove(&id); } else { self.disabled.insert(id); }
-            }
-        } else {
-            self.drag_target = None;
-            if clicked {
-                if let Some(id) = hovered_key {
-                    if mods.shift || mods.ctrl || mods.command {
-                        if !self.pinned.remove(&id) { self.pinned.insert(id); }
-                    } else { self.pinned.clear(); self.pinned.insert(id); }
-                } else if let Some(pp) = ctx.input(|i| i.pointer.interact_pos()) {
-                    if aside.contains(pp) && !on_btn && ctx.layer_id_at(pp) == Some(ui.layer_id()) { self.pinned.clear(); }
+        let panel_layer = ui.layer_id();
+        let mut hovered_key: Option<i64> = None;
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(aside), |ui| {
+            egui::ScrollArea::vertical().id_salt("kb_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                let (canvas, _) = ui.allocate_exact_size(vec2(ui.available_width(), geo.h * u), Sense::hover());
+                let origin = pos2(canvas.center().x - geo.w * u / 2.0, canvas.min.y);
+                let mut draw_order: Vec<(usize, bool)> = vec![];
+                for (idx, key) in geo.keys.iter().enumerate() {
+                    let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u))).collect();
+                    let over = !on_btn && ptr.map_or(false, |pp| aside.contains(pp) && rects.iter().any(|rc| rc.contains(pp)));
+                    if over { hovered_key = Some(key.id); }
+                    draw_order.push((idx, over));
                 }
-            }
-        }
+                draw_order.sort_by_key(|(_, over)| *over);
+
+                if self.filter_mode {
+                    if pressed { if let Some(id) = hovered_key { self.drag_target = Some(self.disabled.contains(&id)); } }
+                    if !down { self.drag_target = None; }
+                    if let (Some(enable), Some(id)) = (self.drag_target, hovered_key) {
+                        if enable { self.disabled.remove(&id); } else { self.disabled.insert(id); }
+                    }
+                } else {
+                    self.drag_target = None;
+                    if clicked {
+                        if let Some(id) = hovered_key {
+                            if mods.shift || mods.ctrl || mods.command {
+                                if !self.pinned.remove(&id) { self.pinned.insert(id); }
+                            } else { self.pinned.clear(); self.pinned.insert(id); }
+                        } else if let Some(pp) = ctx.input(|i| i.pointer.interact_pos()) {
+                            if aside.contains(pp) && !on_btn && ctx.layer_id_at(pp) == Some(panel_layer) { self.pinned.clear(); }
+                        }
+                    }
+                }
+
+                let p = ui.painter();
+                for (idx, over) in draw_order {
+                    let key = &geo.keys[idx];
+                    let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u)).shrink(1.5)).collect();
+                    let n = counts.get(&key.id).copied().unwrap_or(0);
+                    let off = self.disabled.contains(&key.id);
+                    let fill = if off { Color32::from_rgb(20, 21, 23) } else if n == 0 { BG2 } else { heat(norm(self.scale, n, max, &sorted)) };
+                    let is_pinned = self.pinned.contains(&key.id);
+                    let stroke = if is_pinned { Stroke::new(2.0_f32, ACCENT_HI) } else if over { st(ACCENT_HI) } else if self.filter_mode && !off { st(ACCENT) } else if off { st(BG2) } else { st(BG0) };
+                    for rc in &rects { p.rect_filled(*rc, 0.0, fill); }
+                    for rc in &rects { p.rect_stroke(*rc, 0.0, stroke); }
+                    let tc = if off { Color32::from_rgb(70, 72, 78) } else if lum(fill) > 150.0 { Color32::from_rgb(20, 22, 25) } else { Color32::from_rgb(235, 238, 240) };
+                    let r0 = rects[0];
+                    let last = rects[rects.len() - 1];
+                    match key.id {
+                        0x148 | 0x150 | 0x14B | 0x14D => {
+                            let (dx, dy) = match key.id { 0x148 => (0.0, -1.0), 0x150 => (0.0, 1.0), 0x14B => (-1.0, 0.0), _ => (1.0, 0.0) };
+                            tri(ui, pos2(r0.center().x, r0.min.y + r0.height() * 0.38), dx, dy, tc);
+                        }
+                        0x039 => {}
+                        id => {
+                            let mut lab = self.key_name(id);
+                            let maxc = ((r0.width() / (fs * 0.55)) as usize).max(3);
+                            if lab.chars().count() > maxc { lab = lab.chars().take(maxc).collect(); }
+                            p.text(r0.min + vec2(4.0, 2.0), Align2::LEFT_TOP, lab, FontId::proportional(fs), tc);
+                        }
+                    }
+                    if self.opt.counts && u >= 22.0 && n > 0 && !off {
+                        p.text(pos2(last.center().x, last.max.y - 2.0), Align2::CENTER_BOTTOM, fmt_compact(n), FontId::proportional(cs), tc);
+                    }
+                }
+            });
+        });
 
         let mut shown: Vec<i64> = if !self.pinned.is_empty() { self.pinned.iter().copied().collect() } else { hovered_key.into_iter().collect() };
         shown.sort();
@@ -409,39 +448,8 @@ impl Keyboard {
                 self.last_dq = Some(dq);
             } else if dchanged { ctx.request_repaint_after(Duration::from_millis(130)); }
         }
-
-        for (idx, over) in draw_order {
-            let key = &geo.keys[idx];
-            let rects: Vec<Rect> = key.parts.iter().map(|(x, y, w, h)| Rect::from_min_size(origin + vec2(x * u, y * u), vec2(w * u, h * u)).shrink(1.5)).collect();
-            let n = counts.get(&key.id).copied().unwrap_or(0);
-            let off = self.disabled.contains(&key.id);
-            let fill = if off { Color32::from_rgb(20, 21, 23) } else if n == 0 { BG2 } else { heat(norm(self.scale, n, max, &sorted)) };
-            let is_pinned = self.pinned.contains(&key.id);
-            let stroke = if is_pinned { Stroke::new(2.0_f32, ACCENT_HI) } else if over { st(ACCENT_HI) } else if self.filter_mode && !off { st(ACCENT) } else if off { st(BG2) } else { st(BG0) };
-            for rc in &rects { p.rect_filled(*rc, 0.0, fill); }
-            for rc in &rects { p.rect_stroke(*rc, 0.0, stroke); }
-            let tc = if off { Color32::from_rgb(70, 72, 78) } else if lum(fill) > 150.0 { Color32::from_rgb(20, 22, 25) } else { Color32::from_rgb(235, 238, 240) };
-            let r0 = rects[0];
-            let last = rects[rects.len() - 1];
-            match key.id {
-                0x148 | 0x150 | 0x14B | 0x14D => {
-                    let (dx, dy) = match key.id { 0x148 => (0.0, -1.0), 0x150 => (0.0, 1.0), 0x14B => (-1.0, 0.0), _ => (1.0, 0.0) };
-                    tri(ui, pos2(r0.center().x, r0.min.y + r0.height() * 0.38), dx, dy, tc);
-                }
-                0x039 => {}
-                id => {
-                    let mut lab = self.key_name(id);
-                    let maxc = ((r0.width() / (fs * 0.55)) as usize).max(3);
-                    if lab.chars().count() > maxc { lab = lab.chars().take(maxc).collect(); }
-                    p.text(r0.min + vec2(4.0, 2.0), Align2::LEFT_TOP, lab, FontId::proportional(fs), tc);
-                }
-            }
-            if self.opt.counts && u >= 30.0 && n > 0 && !off {
-                p.text(pos2(last.center().x, last.max.y - 2.0), Align2::CENTER_BOTTOM, fmt_compact(n), FontId::proportional(cs), tc);
-            }
-        }
         if self.result.is_none() {
-            p.text(kb_area.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
+            ui.painter_at(kb_area).text(kb_area.center(), Align2::CENTER_CENTER, "chargement…", FontId::proportional(14.0), TEXT_DIM);
         }
 
         self.legend(ui, kb_area, max, &sorted);

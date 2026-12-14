@@ -2,7 +2,7 @@
 #ifndef CoreExe
   #define CoreExe "keystats-core.exe"
 #endif
-#define AppVer "1.1.0"
+#define AppVer "1.1.2"
 
 [Setup]
 AppId={{8D3C2E64-5B7A-4F0E-9C21-6A4F1B7E2D90}

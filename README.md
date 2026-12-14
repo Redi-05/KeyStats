@@ -35,7 +35,7 @@ KeyStats **compte**, il n'espionne pas.
 
 Windows 10 ou 11. Aucun droit administrateur nécessaire.
 
-1. Téléchargez **`KeyStats-Setup-1.1.0.exe`** depuis la page [Releases](../../releases) du dépôt.
+1. Téléchargez **`KeyStats-Setup-1.1.2.exe`** depuis la page [Releases](../../releases) du dépôt.
 2. Double-cliquez, puis suivez l'assistant. Vous pouvez cocher « Lancer KeyStats au démarrage de Windows ».
 3. À la fin, laissez « Lancer KeyStats maintenant » coché.
 

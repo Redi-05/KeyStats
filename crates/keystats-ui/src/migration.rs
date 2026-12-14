@@ -163,7 +163,11 @@ impl MigrationScreen {
     fn card_contents(&mut self, ui: &mut Ui, ctx: &egui::Context, card_inner_w: f32) -> MigAction {
         let mut action = MigAction::None;
 
-        ui.label(egui::RichText::new("Mise à jour KeyStats 1.1.0").size(22.0).color(ACCENT));
+        ui.label(
+            egui::RichText::new(format!("Mise à jour KeyStats {}", env!("CARGO_PKG_VERSION")))
+                .size(22.0)
+                .color(ACCENT),
+        );
         ui.label(
             egui::RichText::new(format!(
                 "Migration de la base de données (schéma v{} -> v{})",
